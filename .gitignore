@@ -1,0 +1,27 @@
+# 秘密（绝不入库，PRD §14.13）
+config.yaml
+config.local.yaml
+credentials*
+*.secret
+.env
+
+# 录像/数据/模型（PRD §8）
+videos/
+recordings/
+*.mp4
+*.mkv
+*.m3u8
+*.onnx
+*.rknn
+*.pt
+*.engine
+
+# 运行时
+logs/
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+
+# 沙箱辅助文件
+.gitconfig-sandbox
