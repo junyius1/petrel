@@ -1,0 +1,86 @@
+/*
+ * v4l2_capture — 单路 MJPG 采集（P1）
+ *
+ * - by-id 设备路径（禁止 /dev/videoN）
+ * - 能力探测：格式/分辨率/帧率白名单
+ * - MMAP 环形缓冲（nbuf 个 DMA 缓冲）
+ * - 断连重连：DQBUF 硬错误 或 看门狗（无帧超时）→ close/reopen 循环
+ * - 统计：帧数/丢帧/重连/错误/FPS/最近帧年龄/USB 带宽
+ *
+ * 单线程 poll 模型：poll(video_fd 可读 | UDS)；DQBUF 处理采集，UDS 处理 stats/ping。
+ * 本模块 P1 只把帧留在环形缓冲内（供 P3 接入硬件管线），不落盘。
+ */
+#ifndef PETREL_V4L2_CAPTURE_H
+#define PETREL_V4L2_CAPTURE_H
+
+#include <stdint.h>
+#include <sys/types.h>
+#include <time.h>
+
+#define V4L2_MAX_BUFS 16
+
+typedef struct {
+    char  devpath[256];        /* by-id 全路径 */
+    uint32_t width, height;
+    uint32_t fps;
+    int     nbuf;
+
+    int    fd;                 /* <0 = 未打开 */
+    void  *base;               /* MMAP 基址 */
+    size_t bufsz;
+    struct {
+        int  idx;
+        void *ptr;
+        size_t len;
+        int   queued;
+    } bufs[V4L2_MAX_BUFS];
+
+    /* 统计 */
+    uint64_t frames_captured;
+    uint64_t frames_dropped;   /* 环形缓冲满时覆盖旧帧 */
+    uint64_t reconnects;
+    uint64_t errors;
+    struct timespec t_open;    /* 本段连接起始 */
+    struct timespec t_last_frame;
+    int    have_last;
+
+    /* 看门狗：超过该毫秒数无新帧视为断连 */
+    int    watchdog_ms;
+
+    /* 最新帧槽（环形）：P3 从此取帧；P1 仅暴露统计 */
+    int    latest_idx;
+} v4l2_cap_t;
+
+/*
+ * 能力探测（只读，不启动采集）。
+ * 返回 0 = 找到 width×height MJPG 且 fps 在白名单内；
+ * 非 0 = 不满足（detail 输出缺失项）。probe 字符串输出到 detail（buf 足够大）。
+ */
+int v4l2_probe(const char *devpath, uint32_t width, uint32_t height,
+               uint32_t fps, char *detail, size_t detail_sz);
+
+/* 打开设备 + 配置 MMAP + STREAMON。失败返回 -1（errno 保留在 *errno_ptr 可选）。 */
+int  v4l2_cap_open(v4l2_cap_t *cap);
+/* 停止采集并关闭 fd（幂等）。 */
+void v4l2_cap_close(v4l2_cap_t *cap);
+
+/*
+ * 一次 DQBUF/QUEUE 处理（非阻塞，poll 已确认可读）。
+ * 返回：0 = 取到一帧；-1 = 硬错误（应重连）；-2 = 无帧（EAGAIN，正常）。
+ */
+int  v4l2_cap_dqbuf(v4l2_cap_t *cap);
+
+/* 看门狗检查：距最近帧超过 watchdog_ms 返回 1（应重连），否则 0。 */
+int  v4l2_cap_watchdog(v4l2_cap_t *cap);
+
+/* 计算当前段 FPS（基于 frames_captured 增量，调用方维护上次值；此处给会话平均）。 */
+double v4l2_cap_fps(const v4l2_cap_t *cap);
+
+/* 最近帧年龄（ms）；无帧返回 -1。 */
+long v4l2_cap_last_frame_age_ms(const v4l2_cap_t *cap);
+
+/* USB 带宽检查：读 by-id 设备及其父级 hub 的 bwalloc/bwused（µframe 单位），
+ * 输出到 detail。找不到设备返回 -1。 */
+int v4l2_usb_bw_report(const char *devpath, char *detail, size_t detail_sz);
+
+#endif

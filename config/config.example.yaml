@@ -24,6 +24,7 @@ capture:
   fps: 30
   fourcc: MJPG
   reconnect_interval_sec: 2             # 断连重连间隔
+  watchdog_sec: 5                       # 无帧看门狗：超时无帧视为断连
   frame_queue: 8                        # DMA 缓冲队列深度
 
 pipeline:
