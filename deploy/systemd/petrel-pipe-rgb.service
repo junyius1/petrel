@@ -1,0 +1,20 @@
+[Unit]
+Description=Petrel NVR — video pipeline (RGB camera)
+Documentation=file:/opt/petrel/docs/ARCHITECTURE.md
+Wants=npu-S11.service
+After=network.target local-fs.target npu-S11.service
+
+[Service]
+Type=simple
+ExecStart=/opt/petrel/bin/petrel-pipe --cam rgb --config /opt/petrel/config/config.local.yaml
+Restart=always
+RestartSec=2
+# 视频路径全硬件，CPU 预算给 NPU/检测；此处仅兜底
+Nice=5
+LimitNOFILE=4096
+# MPP 退出期缓冲引用告警属已知基线（HARDWARE_COMPATIBILITY.md §14.7），
+# systemd 以 SIGTERM 退出码判定，非 0 退出会触发重启，属预期自愈。
+Environment=LD_LIBRARY_PATH=/opt/petrel/lib
+
+[Install]
+WantedBy=multi-user.target

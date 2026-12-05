@@ -1,0 +1,17 @@
+[Unit]
+Description=Petrel NVR — video pipeline (NIR camera)
+Documentation=file:/opt/petrel/docs/ARCHITECTURE.md
+Wants=npu-S11.service
+After=network.target local-fs.target npu-S11.service
+
+[Service]
+Type=simple
+ExecStart=/opt/petrel/bin/petrel-pipe --cam nir --config /opt/petrel/config/config.local.yaml
+Restart=always
+RestartSec=2
+Nice=5
+LimitNOFILE=4096
+Environment=LD_LIBRARY_PATH=/opt/petrel/lib
+
+[Install]
+WantedBy=multi-user.target

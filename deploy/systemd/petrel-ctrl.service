@@ -1,0 +1,15 @@
+[Unit]
+Description=Petrel NVR — event controller (state machine / storage / NAS sync / ntfy)
+After=network.target petrel-pipe-rgb.service petrel-pipe-nir.service
+Wants=petrel-pipe-rgb.service petrel-pipe-nir.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/petrel/src/ctrl/main.py --config /opt/petrel/config/config.local.yaml
+Restart=always
+RestartSec=2
+# 崩溃恢复：SQLite 队列（PENDING/UPLOADING/VERIFYING/SYNCED/RETRY）启动时对账，
+# 覆盖"远端 rename 完成但本地未写 SYNCED"窗口（见 ARCHITECTURE.md D8）
+
+[Install]
+WantedBy=multi-user.target

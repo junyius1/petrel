@@ -1,0 +1,92 @@
+# ============================================================================
+# Petrel NVR V1 — 示例配置（无密钥；本机实际配置用 config/config.local.yaml，
+# 该文件已在 .gitignore，600 权限）
+# 部署路径约定：二进制/库/模型 /opt/petrel；数据 /opt/petrel/data
+# ============================================================================
+
+system:
+  data_dir: /opt/petrel/data            # 根数据目录
+  log_dir: /opt/petrel/data/logs        # 各单元日志（petrel-*.log）
+  state_dir: /opt/petrel/data/state     # SQLite 等持久状态
+  log_level: info                       # debug | info | warn | error
+  pid_dir: /run/petrel
+
+cameras:
+  # by-id 稳定路径，禁止依赖 /dev/videoN
+  rgb:
+    v4l2_by_id: /dev/v4l/by-id/usb-C-ASPIRE_EP17WD_RGB_ASPIRE2105280141-video-index0
+  nir:
+    v4l2_by_id: /dev/v4l/by-id/usb-C-ASPIRE_EP17LM_NIR_ASPIREIR2105280141-video-index0
+
+capture:
+  width: 1024
+  height: 768
+  fps: 30
+  fourcc: MJPG
+  reconnect_interval_sec: 2             # 断连重连间隔
+  frame_queue: 8                        # DMA 缓冲队列深度
+
+pipeline:
+  # 主路径：MPP MJPEG 硬解 → RGA NV16→NV12 → RGA 画框 → MPP H.264 硬编（E1 零拷贝）
+  box_color_word: 0xff2c9615            # RGA 2-port RGBA→NV12 逐字节直通公式，真绿（Y=150,U=44,V=21）
+  box_ttl_sec: 1.0                      # 框坐标保持时长（检测抖动容忍）
+  color_selfcheck: true                 # 启动时绿色自检（失败退回 CPU 画框并告警）
+  encode:
+    codec: h264
+    bitrate_kbps: 2000                  # CBR
+    fps: 30
+    profile: baseline
+
+detector:
+  model: /opt/petrel/models/yolov5n_640x480.rknn
+  # 检测帧：pipe 侧 RGA 降采样 640×480 NV12，无 letterbox，坐标 (×1.6, ×1.6) 映射回 1024×768
+  input_width: 640
+  input_height: 480
+  target_classes: [person]              # V1 仅 person
+  conf_threshold: 0.5
+  conf_threshold_nir: 0.45              # NIR 场景可单独调（P2 实测后定）
+  poll_interval_ms: 250                 # 检测器拉帧间隔（2–5 fps 自节流）
+  npu:
+    transfer_proxy_socket: /dev/socket/ntb   # npu_transfer_proxy（firefly 驱动包提供）
+    rpath: /usr/lib
+
+recording:
+  dir: /opt/petrel/data/recordings      # <cam>/<YYYY-MM-DD>/<cam>_<eventid>_<startUTC>.mp4
+  finalize_timeout_sec: 5               # stop 后等待 moov 落盘/正式名
+  capacity:
+    warn_free_mb: 2048                  # 低空间告警阈值
+    protect_unsynced: true              # 未 SYNCED 文件永不被清理
+
+event:
+  no_person_timeout_sec: 15             # 最后一次检出后持续无人的收尾超时
+  jitter_tolerance_sec: 1.5             # 短抖动不结束事件
+  min_event_sec: 3                      # 最短事件时长（防抖触发）
+
+nas:
+  enabled: true
+  host: 192.168.0.110
+  port: 445
+  share: petrel
+  remote_dir: /
+  credentials_file: /opt/petrel/credentials.yaml   # 本机文件，不入 git
+  queue_db: /opt/petrel/data/state/nas_queue.db
+  verify:
+    size: true
+    sha256: true
+  retry:
+    max_attempts: 8
+    base_delay_sec: 5
+    max_delay_sec: 600
+    jitter: true
+    backoff_factor: 2
+  delete_local_after_sync: true         # 仅校验通过（SYNCED）后删本地
+
+ntfy:
+  enabled: true
+  url: https://ntfy.sh
+  topic: petrel
+  # token 放 credentials.local 文件（ntfy.token），不入 git
+  dedup_window_sec: 60                  # 同 cam 同类告警去重窗口
+  min_interval_sec: 30                  # 同 cam 最短告警间隔（限频）
+  max_retries: 3
+  include: [event_start, event_end, ntu_offline, low_storage, sync_backlog]
