@@ -56,6 +56,34 @@ class DeviceSSH:
         err = stderr.read().decode("utf-8", errors="replace")
         return exit_code, out, err
 
+    def get(self, remote, local, use_exec=False):
+        """下载文件。use_exec=True 时走 exec 通道（SFTP 命名空间异常时用）。"""
+        if not use_exec:
+            sftp = self.client.open_sftp()
+            try:
+                sftp.get(remote, local)
+                return
+            finally:
+                sftp.close()
+        # exec 通道读原始二进制
+        stdin, stdout, stderr = self.client.exec_command(f"cat {remote}", timeout=120)
+        with open(local, "wb") as f:
+            while True:
+                chunk = stdout.channel.recv(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+
+    def put(self, local, remote, mode=None):
+        """SFTP 上传。"""
+        sftp = self.client.open_sftp()
+        try:
+            sftp.put(local, remote)
+            if mode is not None:
+                sftp.chmod(remote, mode)
+        finally:
+            sftp.close()
+
     def close(self):
         self.client.close()
 

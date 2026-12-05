@@ -1,0 +1,5 @@
+# 探测产物默认不入库（失败运行会产生数百 MB 垃圾码流/图像）
+*
+# 例外：RGA 画框可行性证据图（320x240, mmuFlag=1，小尺寸可视化证据）
+!/.gitignore
+!/rga_fill_evidence_320x240.ppm

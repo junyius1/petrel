@@ -1,10 +1,10 @@
 # HARDWARE_COMPATIBILITY.md — RK3399Pro 硬件调查报告
 
-**阶段：** 第二阶段（硬件调查）
+**阶段：** 第二阶段（硬件调查）+ 2026-12-05 追加第三轮 RGA/MPP 硬件画框 & 零拷贝编码实测（§13）
 **目标设备：** Firefly RK3399Pro AIO（`192.168.31.208`，SSH user `firefly`）
 **调查方式：** 全部通过 SSH 远程执行；以只读命令为主，辅以 3 组短时非破坏性实测（采集测试仅写 `/tmp`，测后已清理；未安装/卸载任何包，未改动系统组件）
-**调查日期：** 2026-08-20（设备 uptime 16h+）
-**探测脚本：** `scripts/hwprobe/`（probe_broad / probe_deep / probe_cam_dual / probe_poc_drawbox / probe_poc2 / probe_poc3，可重复执行）
+**调查日期：** 2026-08-20（设备 uptime 16h+）；2026-12-05 追加 RGA/MPP 探针实测
+**探测脚本：** `scripts/hwprobe/`（probe_broad / probe_deep / probe_cam_dual / probe_poc_drawbox / probe_poc2 / probe_poc3，可重复执行；RGA/MPP 专项见 `scripts/hwprobe/rga_poc/` + run_rga_poc.py / run_rga_diag.py / run_rga_evidence.py）
 
 ---
 
@@ -16,7 +16,7 @@
 | C2 | **VPU 硬件编码器（h264_rkmpp）在当前 ffmpeg 下不可用**（firefly 定制 ffmpeg 4.1.4 的 rkmpp 编码器与内核 vcodec 驱动不匹配，所有编码尝试失败） | §3.2 |
 | C3 | **CPU 软件编码完全够用**：双路 1024×768@30fps + drawbox 画框 + drawtext 文字 + libx264 同时运行，6 核 CPU 总占用 ~41%，温度 42.8°C，内存富余 | §5 |
 | C4 | **双路摄像头 1024×768 MJPG@30 并发实测通过**：纯采集 40s 各 1200/1200 帧零丢帧；全链路 30s 各 ~900/900 帧 | §4 |
-| C5 | **矩形框只能由 CPU 画**（drawbox/drawtext 滤镜实测可用并已抽帧验证写入 MP4）；RGA 只能做缩放/格式转换，不能画框；NPU/GPU/VPU 均无画框功能 | §3.3, §5.2 |
+| C5 | **矩形框生产路径只能由 CPU 画**（drawbox/drawtext 滤镜实测可用并已抽帧验证写入 MP4）。RGA 修正结论（2026-12-05 实测）：RGA2 **具备** color fill 能力，默认路径因驱动 DMA 映射失败而静默不写；`mmuFlag=1` 时**小尺寸（≤~640×480）可真实写像素**（走 swiotlb bounce，非零拷贝）；**全分辨率（1024×768）fill 会耗尽 1MB swiotlb 池 → 内核挂死 + watchdog 重启**；且 RGA fd 无法被 MPP 导入做零拷贝编码。**RGA 不能承担全帧画框生产路径** | §3.3, §5.2, §13 |
 | C6 | **内核无 cifs、无 /lib/modules** → 无法 `mount -t cifs`；但 **libsmbclient 4.7.6 已装**，用户态 `smbclient`/pysmb 路线可行；NAS 445 端口可达 | §7 |
 | C7 | 设备当前跑 **WiFi（wlan0）**，eth0 存在但无网线（NO-CARRIER）；NAS 在另一子网经路由器可达，ping 4.5–91ms | §6 |
 | C8 | 本地存储 = eMMC `/userdata`（overlayroot），**剩余 9.6G**，写速 48MB/s——对 2Mbps 事件录像裕量极大 | §5.3 |
@@ -80,18 +80,24 @@
   合成源也失败 → 排除采集侧问题，是 **ffmpeg rkmpp 编码器 ↔ 内核 vcodec 驱动 API 不匹配**（dmesg 出现 `rk_vcodec: vpu_service_ioctl:2138: error: unknown vpu service ioctl cmd`，即内核里有 rk_vcodec 驱动但老 ffmpeg 的调用方式不被接受）。
 - `h264_v4l2m2m` 编码器打开失败（无可用 m2m 设备节点）。
 - `hevc_rkmpp` **只有解码器**，无 HEVC 编码器。
-- MPP 用户态库存在（`librockchip_mpp.so.1`、gstreamer `libgstrockchipmpp`）→ 理论上可写 C 层 MPP 编码器或用 GStreamer `rkmppenc`，但属于额外工程，V1 不做。
+- MPP 用户态库存在（`librockchip_mpp.so.1`，firefly build `3fedc6cd` 2020-10-23、gstreamer `libgstrockchipmpp`）→ 2026-12-05 已直连 MPP C API 独立验证（`scripts/hwprobe/rga_poc/mpp_enc_probe.c`）：**同样失败**，`mpp_enc_hal_start failed return -1` + `VPU_IOC_SET_REG ioctl failed ret -1 errno 14 (EADDRNOTAVAIL)`，0 包输出——结论从"仅 ffmpeg 问题"升级为 **MPP 用户态库 ↔ 内核 vcodec 驱动版本不匹配**（完整证据链见 §13.4）。
 
 **判定**：编码侧走 **libx264 软编**（实测性能见 §5，裕量充足）。这是 Petrel V1 的既定路线，不依赖 VPU。
 
-### 3.3 RGA / GPU —— 可用但不承担画框
+### 3.3 RGA / GPU —— RGA 能画小框（mmuFlag=1），但不能承担生产画框（2026-12-05 修正）
 
-- **RGA 2.0**：`/dev/rga` 存在，`librga.so.2.0.0` + `/usr/include/rga` 头文件齐全。能力 = 2D 拷贝/缩放/旋转/整图 blit，**不能绘制任意矩形/文字**。用途：未来若需加速"检测小图缩放"或"格式转换"可用，V1 非必需。
+- **RGA 2.0**（内核驱动 `RGA_GET_VERSION:3.02`）：`/dev/rga` 存在，`librga.so.2.0.0` + `/usr/include/rga` 头文件齐全。2026-12-05 第三轮实测（`scripts/hwprobe/rga_poc/`）修正早期"RGA 不能画框"的结论：
+  1. **RGA2 有 color fill 能力**（驱动源码 `color_fill_mode` 确认），可以 `c_RkRgaColorFill` 在 NV12 上填任意矩形 → 空心框 = 4 段 fill 组合；
+  2. **默认路径静默失败**：librga 2.0.0 不置 `mmuFlag` 时，驱动报 `Fix it please enable iommu flag` / `rga2_get_img_info fail` / `RGA2 : DMA buf copy error`，`c_RkRgaColorFill` 返回 0 但**像素完全没变**（读回校验）——根因是本板 RGA 设备树节点无 `iommus`（无 SMMU），且无 `/dev/ion*`、无 dma_heap、`swiotlb=1` 仅 1MB bounce 池；
+  3. **`mmuFlag=1` 小尺寸可用**：置 `rga_info_t.mmuFlag=1` 走 swiotlb/CPU bounce 路径后，320×240 NV12 的 4 段 fill 真实写出（`rga_fill_evidence.c` PASS，证据图 `rga_poc/artifacts/rga_fill_evidence_320x240.ppm`；注意：本驱动 NV12 fill 实际只写 Y 平面为 0、UV 保持原值，框呈黑色而非红色，属驱动行为，不影响"能画框"判定）；
+  4. **全分辨率不可行且危险**：1024×768 NV12 ≈ 1.18MB > 1MB swiotlb 池，`mmuFlag=1` 下反复 fill **挂死内核并触发 watchdog 重启**（`rga_diag4.c` 实测）。**安全上限 ≤ ~640×480**；
+  5. **RGA → MPP 零拷贝不通**：MPP 无法 mmap/import RGA 分配的 DMA fd（`mpp_buffer_mmap ... map failed` + assert 崩溃），且 MPP 编码器本身在本板不可用（§3.2/§13.4）→ "RGA 画框 + MPP 硬编"这条免 CPU 路径整体不成立。
+  用途修正：RGA 在本板**只能**用于小尺寸/缩略图的 fill 类操作（如缩略图标记），**不能**作为全帧 1024×768 检测框生产画框引擎。
 - **GPU Mali G51**：DRM 节点齐全、devfreq 在管。可 GLES 画框，但 GPU→CPU 读回像素路径复杂、为画几个框引入 EGL 不值得。**不用**。
 
 ### 3.4 结论：画框走 CPU（回答"能否用硬件画 YOLO 矩形框"）
 
-**不能，也不需要。** 四个加速器中没有任何一个的职责是"画矩形"：NPU 只推理、VPU 只编码、RGA 只搬整块图、GPU 读回成本高。行业标准做法（含 Rockchip 官方 AI 流水线）就是 **CPU 在解码后的像素上画框 → 交编码器**。实测证明这条路在本设备完全成立：
+**生产路径上不能（硬件路径已实测排除），也不需要。** 逐加速器排除（2026-12-05 后）：NPU 只推理且当前镜像不可用（§3.1）、VPU 只编码且本板 VPU 编码已证实不可用（§3.2/§13.4）、RGA 有 fill 能力但默认路径静默失败 + `mmuFlag=1` 仅限小尺寸 bounce 路径 + 全分辨率会挂死内核 + 无法零拷贝进 MPP（§3.3/§13）、GPU 读回成本高。行业标准做法（含 Rockchip 官方 AI 流水线）就是 **CPU 在解码后的像素上画框 → 交编码器**。实测证明这条路在本设备完全成立：
 
 - `drawbox`、`drawtext` 滤镜可用（DejaVu 字体存在）；
 - 画框内容**真实写入 MP4 像素**（`ffprobe` + 抽帧 PNG 验证，§5.2）；
@@ -276,3 +282,79 @@ Shinobi 的框只存在浏览器 DOM，录像文件无框；Petrel 的框在编�
 2. P1：双路采集服务化（by-id 识别 + 独立进程/任务 + 断线重连 + 帧统计），复测 §4.3 作为基线。
 3. P2：CPU 路线 YOLO（ONNX Runtime，YOLOv5n，抽帧 2–5fps 可配），实测单/双路 FPS 与延迟。
 4. P3：画框管线定案——ffmpeg 滤镜链烧框（§5.1 模板）+ 坐标映射（检测输入分辨率 → 录像分辨率）+ 抽帧解码验证（PRD §5 强制）。
+
+硬件画框/零拷贝编码路径已由第三轮实测排除（§13），P3 直接按 CPU 画框 + libx264 定案。
+
+---
+
+## 13. 第三轮实测：RGA 硬件画框 & MPP 零拷贝编码（2026-12-05）
+
+**目标：** 回答生产前两个硬件问题，判断 Petrel 能否绕开 CPU 画框 / 全帧 CPU 拷贝：
+
+- **Q1**：RGA 硬件 color fill 能否在 NV12 视频帧上画（空心）矩形框？
+- **Q2**：RGA 分配的 DMA 缓冲 fd 能否零拷贝传入 MPP H.264 硬件编码器？
+
+**探测脚本：** `scripts/hwprobe/rga_poc/`（rga_drawbox_poc / rga_diag{,2,3,4} / mpp_enc_probe / rga_fill_evidence + run.sh），编排脚本 `scripts/hwprobe/run_rga_{poc,diag,evidence}.py`。证据图：`rga_poc/artifacts/rga_fill_evidence_320x240.ppm`。
+
+### 13.1 环境事实（决定 RGA 行为的关键约束）
+
+| 项 | 实测 |
+|---|---|
+| RGA 设备树节点 | `/proc/device-tree/rga@ff680000`，compatible `rockchip,rga2`，有 `dma-coherent`，**无 `iommus` 属性（无 SMMU）** |
+| DMA 分配器 | **无** `/dev/ion*`、**无** `/dev/dma_heap/`、无可确认的 CMA 预留 |
+| 内核 bounce 池 | cmdline `swiotlb=1` → **仅 1MB** swiotlb 池 |
+| RGA 驱动版本 | `RGA_GET_VERSION:3.02`（firefly 4.4.194 内核定制 backport，与上游 rockchip develop-4.4 源码不完全一致，行为以设备实测为准） |
+| MPP 运行时 | `librockchip_mpp.so.1`，firefly build `3fedc6cd` 2020-10-23 |
+
+### 13.2 Q1 证据链（RGA 画框）
+
+| 探针 | 配置 | 结果 |
+|---|---|---|
+| `rga_diag.c` T1 | 默认路径（mmuFlag=0）fill，128²/320×240/640×480，DRM 缓存/非缓存 | **全部静默失败**：`c_RkRgaColorFill` 返回 0，读回像素未变；dmesg：`rga: Fix it please enable iommu flag` / `src/dst:rga2_get_img_info fail` / `RGA2 : DMA buf copy error` |
+| `rga_diag2.c` | 驱动级 blit 自拷贝（64×64 区域拷贝） | 同样 `get_img_info fail` → **默认路径 DMA 映射整体不可用**，与 fill 无关；也排除了"换分配者"思路（MPP 分配的 fd 交给 RGA 同样失败） |
+| `rga_diag3.c` | `rga_info_t.mmuFlag=1`，256×256 NV12 | **突破口**：C2(fd+virAddr) 与 C3(仅 virAddr) 均 PASS，红像素读回确认 |
+| `rga_diag4.c` | `mmuFlag=1`，1024×768 NV12（1.18MB > 1MB 池） | **内核挂死 → watchdog 重启**（bounce 路径被耗尽/挂住）⚠️ 禁止在本板重跑 |
+| `rga_fill_evidence.c` | `mmuFlag=1`，320×240 NV12，4 段 fill 组成 6px 空心框（80,60,160×120） | **PASS**：框边 Y=0、框心/框外 Y=128，PPM 导出并经主机像素校验（3216 个框边像素） |
+
+**API/布局要点（踩坑修正，P3 若再碰 RGA 必须遵守）：**
+
+- 打包 NV12 布局：Y 行距 = `W`（**不是** librga 的 `bo.pitch`，打包格式下 `bo.pitch = W*1.5`，曾误用 1536 当 1024 行距）；UV 偏移 = `W*H`；总大小 = `W*H*1.5`。
+- `mmuFlag=1` 下 CPU 读写 mmap 缓冲前后必须做 `__clear_cache`（clean + invalidate）。
+- 本驱动 NV12 color fill 实际只把 Y 平面写成 0、UV 平面不动 → 视觉上是**黑色**框而非红色（Y=0, U/V=128 → RGB(0,0,0)）。画任意颜色需同时写 UV 段（额外 fill）或用 `c_RkRgaBlit` 覆盖 UV，均为可行扩展但未实现。
+- `mmuFlag=1` **不是零拷贝**：RGA 经 swiotlb/CPU bounce 搬运数据，带宽与 CPU 占用均受 1MB 池限制。
+
+### 13.3 Q2 证据链（RGA fd → MPP 零拷贝）
+
+| 探针 | 结果 |
+|---|---|
+| `rga_drawbox_poc.c` T2 | `mpp_buffer_import(EXT_DMA, rga_fd)` 后 `mpp_buffer_get_ptr` 失败：`mpp_buffer_mmap ... map failed` + `Assertion p->info.ptr != __null failed` → **RGA fd 无法被 MPP 映射/导入** |
+| 内核侧 | `rk_vcodec: vpu_service_ioctl:2138: error: unknown vpu service ioctl cmd 40086c01`（MPP 与 vcodec 驱动 ioctl 接口不匹配） |
+
+### 13.4 MPP 编码器独立探针（排除探针自身 bug 的最后验证）
+
+`mpp_enc_probe.c`：MPP **自分配**缓冲（不经 RGA），正确 1.0.x 配置键（`prep:width/height/hor_stride/ver_stride/format`、`rc:mode/fps_*/bps_*/gop`、`codec:type`、`MPP_VIDEO_CodingAVC`、`MPP_FMT_YUV420SP`），`encode_put_frame/encode_get_packet`。640×480@30、CBR 2Mbps、30 帧：
+
+```
+mpp[pid]: h264e_api_v2: MPP_ENC_SET_PREP_CFG w:h [640:480] stride [640:480]   ← 配置被接受
+mpp[pid]: mpp_device: mpp_device_send_reg ioctl VPU_IOC_SET_REG failed ret -1 errno 14 Bad address
+mpp[pid]: hal_h264e_vepu2_v2: mpp_device_send_reg failed ret -1
+mpp[pid]: mpp_enc_v2: mpp_enc_hal_start failed return -1
+[result] pkts=0 bytes=0
+```
+
+配置全部被接受（SET_CFG ok、prep/rc 日志正确），失败点在 **MPP 向 VPU 硬件写寄存器的 ioctl 被内核 vcodec 驱动拒绝**（`EADDRNOTAVAIL`），每帧重复失败、0 包输出。结合 §3.2 ffmpeg 侧 `unknown vpu service ioctl cmd`，双向坐实：**firefly MPP 用户态库（2020-10）与内核 rk_vcodec 驱动（2021-08 内核）版本不匹配，VPU 硬编在本板不可用**——与用户态代码写法无关，换 GStreamer rkmppenc 走同一驱动也不会有结果。
+
+### 13.5 结论（对 Q1/Q2 的最终回答）
+
+- **Q1：部分成立、生产不可用。** RGA2 有 color fill，`mmuFlag=1` 时 **≤~640×480 小尺寸**可真实写像素（swiotlb bounce，非零拷贝，有 CPU 代价）；默认路径静默失败；**1024×768 全帧 fill 会挂死内核（watchdog 重启）——安全上限 640×480，全分辨率画框不可行**。
+- **Q2：不成立。** RGA fd 无法被 MPP mmap/import；且 MPP 编码器本身因驱动不匹配不可用。**"RGA 画框 + MPP 零拷贝硬编"的免 CPU 路径在本板不存在。**
+- **生产路径维持不变**：CPU 在解码后的像素上画检测框（ffmpeg drawbox/drawtext 或进程内像素操作）→ libx264 软编（§5 实测裕量充足：双路 1024×768@30 全链路 CPU ~41%）。§5.1 模板即 P3 定案基础。
+- **安全红线（后续实验必须遵守）**：本板禁止对 >640×480 的 NV12 缓冲使用 `mmuFlag=1` RGA 操作；MPP 编码器探针单次数帧 ≤ 少量帧并带 `timeout`，避免 VPU 侧长挂。
+
+### 13.6 对本报告既有结论的修订
+
+| 原结论 | 修订 |
+|---|---|
+| C2「h264_rkmpp 在当前 ffmpeg 下不可用」 | 升级为「VPU 硬编在本板完全不可用（ffmpeg 与 MPP C API 双路实测失败，根因 MPP↔vcodec 驱动不匹配）」 |
+| C5 / §3.3「RGA 不能画框」 | 精确化为「RGA 默认路径静默失败；`mmuFlag=1` 小尺寸可 fill（bounce，非零拷贝）；全分辨率不可行且会挂死内核；RGA→MPP 零拷贝不通 → 生产画框走 CPU」 |
+| §11.7「h264_rkmpp 可否用新 ffmpeg 修复——未验证」 | 已可关闭：问题在 MPP↔内核驱动层，换 ffmpeg（h264_rkmpp 同样经 MPP）无益；若未来要硬编，需 Firefly 出 MPP/vcodec 匹配版本或升级内核+系统（同 §9 方案 B 风险级） |
