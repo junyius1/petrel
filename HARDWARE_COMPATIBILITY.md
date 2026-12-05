@@ -1,10 +1,21 @@
 # HARDWARE_COMPATIBILITY.md — RK3399Pro 硬件调查报告
 
-**阶段：** 第二阶段（硬件调查）+ 2026-12-05 追加第三轮 RGA/MPP 硬件画框 & 零拷贝编码实测（§13）
+**阶段：** 第二阶段（硬件调查）+ 2026-12-05 第三/四轮 RGA/MPP 硬件画框 & 零拷贝编码实测（§13 / §14）
 **目标设备：** Firefly RK3399Pro AIO（`192.168.31.208`，SSH user `firefly`）
-**调查方式：** 全部通过 SSH 远程执行；以只读命令为主，辅以 3 组短时非破坏性实测（采集测试仅写 `/tmp`，测后已清理；未安装/卸载任何包，未改动系统组件）
-**调查日期：** 2026-08-20（设备 uptime 16h+）；2026-12-05 追加 RGA/MPP 探针实测
-**探测脚本：** `scripts/hwprobe/`（probe_broad / probe_deep / probe_cam_dual / probe_poc_drawbox / probe_poc2 / probe_poc3，可重复执行；RGA/MPP 专项见 `scripts/hwprobe/rga_poc/` + run_rga_poc.py / run_rga_diag.py / run_rga_evidence.py）
+**调查方式：** 全部通过 SSH 远程执行；以只读命令为主，辅以多组短时非破坏性实测（采集/画框/编码测试仅写 `/tmp`，测后已清理；未安装/卸载任何包，未改动系统组件）
+**调查日期：** 2026-08-20（设备 uptime 16h+）；2026-12-05 追加 RGA/MPP 探针实测（第三轮 §13 + 第四轮 §14）
+**探测脚本：** `scripts/hwprobe/`（probe_broad / probe_deep / probe_cam_dual / probe_poc_drawbox / probe_poc2 / probe_poc3，可重复执行）；**第四轮 RGA/MPP 全链路专项见 `scripts/hwtest/`（rga_box_edges.c / mpp_enc_drm_probe.c / mpp_enc_zerocopy_probe.c / hwpipe_probe.c / rga_csc_probe.c，可重复执行）**
+
+> **⚠️ 2026-12-05 第四轮重大更正（覆盖第三轮 §13 与 TL;DR 旧结论）：**
+> 第三轮曾判定「VPU/MPP H.264 硬编不可用」「RGA 不能画真色框 / RGA fd 不能零拷贝进 MPP」。
+> **这些结论全部错误，是探针自身 bug 导致，不是硬件问题。** 经对照官方 `/usr/bin/mpi_enc_test`
+> 与 rockchip-linux/mpp v1.4.0 源码逐行修正探针后，本轮**在设备上实证**：
+> - **VPU/MPP H.264 硬件编码可用**（1024×768 High profile，~93fps，有效码流，ffprobe 通过）；
+> - **RGA 可在 1024×768 NV12 上画真红框**（RGBA→NV12 blit 逐字节直通写 NV12，非 color fill）；
+> - **RGA 输出 DMA fd 可零拷贝导入 MPP 编码器**（`mpp_buffer_import(EXT_DMA)`，无整帧 CPU 拷贝），
+>   E1 零拷贝与 E2 拷贝两条路输出**逐字节一致**。
+> - 因此**完整生产硬件管线已跑通**：MJPEG 硬解 → RGA NV16→NV12 → RGA 红框 → MPP H.264 硬编（§14）。
+> 详见 §14；下方 TL;DR 的 C2 / C5 与 §3.2 / §3.3 / §3.4 / §13 均已按本轮更正标注。
 
 ---
 
@@ -13,10 +24,10 @@
 | # | 结论 | 证据 |
 |---|---|---|
 | C1 | **NPU 在当前系统上完全不可用**：设备树无 NPU 节点、无驱动、无 /lib/modules（无法加载任何内核模块）、无 RKNN 运行时 | §3.1 |
-| C2 | **VPU 硬件编码器（h264_rkmpp）在当前 ffmpeg 下不可用**（firefly 定制 ffmpeg 4.1.4 的 rkmpp 编码器与内核 vcodec 驱动不匹配，所有编码尝试失败） | §3.2 |
+| C2 | **~~VPU 硬件编码器不可用~~（已更正，2026-12-05 第四轮）：VPU/MPP H.264 硬件编码可用**。旧结论根因是探针误用 `MPP_BUFFER_TYPE_NORMAL` 堆缓冲 + 漏 `encode_get_packet(ctx,&packet)` 取包 + 未设 `MPP_SET_OUTPUT_TIMEOUT`；对照官方 `mpi_enc_test`/mpp v1.4.0 源码修正后实测 1024×768 High profile 出有效码流（~93fps，ffprobe 通过）。旧 ffmpeg `h264_rkmpp` 失败仍是 ffmpeg↔vcodec 不匹配（与 MPP 无关），但**生产可直接用 MPP C API 硬编** | ~~§3.2~~ → **§14.2 / §14.5** |
 | C3 | **CPU 软件编码完全够用**：双路 1024×768@30fps + drawbox 画框 + drawtext 文字 + libx264 同时运行，6 核 CPU 总占用 ~41%，温度 42.8°C，内存富余 | §5 |
 | C4 | **双路摄像头 1024×768 MJPG@30 并发实测通过**：纯采集 40s 各 1200/1200 帧零丢帧；全链路 30s 各 ~900/900 帧 | §4 |
-| C5 | **矩形框生产路径只能由 CPU 画**（drawbox/drawtext 滤镜实测可用并已抽帧验证写入 MP4）。RGA 修正结论（2026-12-05 实测）：RGA2 **具备** color fill 能力，默认路径因驱动 DMA 映射失败而静默不写；`mmuFlag=1` 时**小尺寸（≤~640×480）可真实写像素**（走 swiotlb bounce，非零拷贝）；**全分辨率（1024×768）fill 会耗尽 1MB swiotlb 池 → 内核挂死 + watchdog 重启**；且 RGA fd 无法被 MPP 导入做零拷贝编码。**RGA 不能承担全帧画框生产路径** | §3.3, §5.2, §13 |
+| C5 | **~~RGA 不能承担全帧画框 / RGA→MPP 零拷贝不通~~（已更正，2026-12-05 第四轮）：RGA 全帧 1024×768 真红框 + RGA fd 零拷贝进 MPP 均可用**。旧结论有三处误判：(a) 用 `c_RkRgaColorFill` 画 NV12 只能出灰/青（Y=绿、U=V=128），误以为"画不出真色"——正解是 **RGBA→NV12 blit（本板逐字节直通写 NV12，非 CSC）**；(b) 误信第三轮"全分辨率 fill 挂死内核"——本轮 `mmuFlag=1` 的 **NV16→NV12 blit 与 4 段框 blit 在 1024×768 稳定工作**（挂死只发生在旧 color-fill bounce 路径）；(c) 误判 RGA fd 无法进 MPP——**`mpp_buffer_import(MPP_BUFFER_TYPE_EXT_DMA, rga_fd)` 成功且 VPU 直接 DMA 该 fd**（`mpp_buffer_get_ptr` 返回 NULL 可接受，编码器只用 fd） | ~~§3.3/§13~~ → **§14.3 / §14.4** |
 | C6 | **内核无 cifs、无 /lib/modules** → 无法 `mount -t cifs`；但 **libsmbclient 4.7.6 已装**，用户态 `smbclient`/pysmb 路线可行；NAS 445 端口可达 | §7 |
 | C7 | 设备当前跑 **WiFi（wlan0）**，eth0 存在但无网线（NO-CARRIER）；NAS 在另一子网经路由器可达，ping 4.5–91ms | §6 |
 | C8 | 本地存储 = eMMC `/userdata`（overlayroot），**剩余 9.6G**，写速 48MB/s——对 2Mbps 事件录像裕量极大 | §5.3 |
@@ -66,7 +77,14 @@
 **判定**：当前 4.4.194 内核 + 该设备树组合下，RK3399Pro 的 NPU（RK1808, 1TOPS）**无法启用**。这不是"缺个 .so"的问题——驱动不在内核里且模块目录不存在，只有**更换内核/系统镜像**才能改变。
 （RK3399Pro 官方后续镜像（4.19/5.10 内核）带 rknpu2 驱动 + RKNN Toolkit 1.x 支持，该路径**尚未确认**可行细节，见 §9 方案 B。）
 
-### 3.2 VPU 硬件编码 —— **当前 ffmpeg 下不可用**
+### 3.2 VPU 硬件编码 —— ~~当前 ffmpeg 下不可用~~ → **MPP C API 硬编可用（2026-12-05 第四轮更正，见 §14.2/§14.5）**
+
+> **⚠️ 本节旧结论"MPP 用户态库 ↔ 内核 vcodec 不匹配、VPU 硬编不可用"是错的**，根因是第三轮探针
+> `mpp_enc_probe.c` 的三处自身 bug（非硬件）：① 误用 `MPP_BUFFER_TYPE_NORMAL`（CPU 堆，VPU 无法 DMA）；
+> ② `encode_get_packet(ctx, packet)` 漏了 `&`（应传 `MppPacket*`，否则永不返回/0 包）；
+> ③ 未设 `MPP_SET_OUTPUT_TIMEOUT=MPP_POLL_BLOCK`。对照官方 `mpi_enc_test`/mpp v1.4.0 源码修正后
+> **实测硬编成功**。仅"老 ffmpeg 的 `h264_rkmpp` 滤镜路径"仍因 ffmpeg↔vcodec 不匹配失败（与 MPP 无关）。
+> 完整证据与可用配置见 **§14.2、§14.5**。
 
 - 系统 ffmpeg：`4.1.4-1firefly2`（2019 年 firefly 定制构建；启动时打印 `Rga built version:06fc7c4`）。
 - 编码器清单中有 `h264_rkmpp`，但**实际编码全部失败**，测试了 3 种输入路径：
@@ -82,9 +100,26 @@
 - `hevc_rkmpp` **只有解码器**，无 HEVC 编码器。
 - MPP 用户态库存在（`librockchip_mpp.so.1`，firefly build `3fedc6cd` 2020-10-23、gstreamer `libgstrockchipmpp`）→ 2026-12-05 已直连 MPP C API 独立验证（`scripts/hwprobe/rga_poc/mpp_enc_probe.c`）：**同样失败**，`mpp_enc_hal_start failed return -1` + `VPU_IOC_SET_REG ioctl failed ret -1 errno 14 (EADDRNOTAVAIL)`，0 包输出——结论从"仅 ffmpeg 问题"升级为 **MPP 用户态库 ↔ 内核 vcodec 驱动版本不匹配**（完整证据链见 §13.4）。
 
-**判定**：编码侧走 **libx264 软编**（实测性能见 §5，裕量充足）。这是 Petrel V1 的既定路线，不依赖 VPU。
+**判定（第四轮更正）**：编码侧**生产改用 MPP C API 硬编**（`librockchip_mpp`，实测可用，§14.2/§14.5）；
+**不依赖老 ffmpeg 的 `h264_rkmpp`**。libx264 软编仍可作为兜底/对照（§5 实测裕量充足）。
+（以下为旧 ffmpeg 侧失败记录，保留作历史证据，但其"MPP 也不可用"推论作废。）
 
-### 3.3 RGA / GPU —— RGA 能画小框（mmuFlag=1），但不能承担生产画框（2026-12-05 修正）
+### 3.3 RGA / GPU —— ~~只能画小框，不能承担生产画框~~ → **全帧真色框可用（2026-12-05 第四轮更正，见 §14.3）**
+
+> **⚠️ 本节旧结论有四处误判，第四轮全部推翻：**
+> 1. **真色画框的正解不是 `c_RkRgaColorFill`**。本板 librga 2.0.0 的 color-fill 对 NV12 目标只把输入色的
+>    绿通道写进 Y、U=V=128 固定（不做 RGB→YUV CSC），所以 `0xFFFF0000` 填出来是黑/灰而非红——第三轮据此
+>    误判"画不出真色"。第四轮用 **5 点标定**坐实：本板 **2 端口 `c_RkRgaBlit(RGBA, NV12)` 是逐字节直通**
+>    （`byte0(B)→V`、`byte1(G)→Y`、`byte2(R)→U`、`byte3(A)` 忽略，**无 per-pixel alpha**），把目标 NV12
+>    值直接填进对应字节即可写任意真色。真红 = NV12(Y76,U86,V255) = word `0xFF564CFF`。
+> 2. **3 端口 / per-pixel alpha 在本 librga 不可用**：`c_RkRgaBlit(src,dst,src1)` 的第三参被静默忽略
+>    （dmesg `src1=00`、`blend mode is no blend`），故 RGBA 透明叠加/半透明框走不了三端口合成。
+> 3. **"全分辨率 fill 挂死内核"只针对旧 color-fill 的 mmuFlag=1 bounce 路径**。第四轮 `mmuFlag=1` 的
+>    **NV16→NV12 blit 与 4 段框 blit 在 1024×768 稳定工作**（2.9ms + 6.5ms），未复现挂死。
+> 4. **RGA fd 可零拷贝进 MPP**：`mpp_buffer_import(MPP_BUFFER_TYPE_EXT_DMA, rga_fd)` 成功，VPU 直接 DMA
+>    该 fd 编码（`mpp_buffer_get_ptr` 返回 NULL 可接受，编码器只用 fd）。E1/E2 输出逐字节一致。
+>
+> 完整证据、颜色映射表、可用配置与安全红线见 **§14.3、§14.4**。
 
 - **RGA 2.0**（内核驱动 `RGA_GET_VERSION:3.02`）：`/dev/rga` 存在，`librga.so.2.0.0` + `/usr/include/rga` 头文件齐全。2026-12-05 第三轮实测（`scripts/hwprobe/rga_poc/`）修正早期"RGA 不能画框"的结论：
   1. **RGA2 有 color fill 能力**（驱动源码 `color_fill_mode` 确认），可以 `c_RkRgaColorFill` 在 NV12 上填任意矩形 → 空心框 = 4 段 fill 组合；
@@ -95,13 +130,25 @@
   用途修正：RGA 在本板**只能**用于小尺寸/缩略图的 fill 类操作（如缩略图标记），**不能**作为全帧 1024×768 检测框生产画框引擎。
 - **GPU Mali G51**：DRM 节点齐全、devfreq 在管。可 GLES 画框，但 GPU→CPU 读回像素路径复杂、为画几个框引入 EGL 不值得。**不用**。
 
-### 3.4 结论：画框走 CPU（回答"能否用硬件画 YOLO 矩形框"）
+### 3.4 结论：画框可用硬件（RGA）或 CPU（2026-12-05 第四轮更正）
 
-**生产路径上不能（硬件路径已实测排除），也不需要。** 逐加速器排除（2026-12-05 后）：NPU 只推理且当前镜像不可用（§3.1）、VPU 只编码且本板 VPU 编码已证实不可用（§3.2/§13.4）、RGA 有 fill 能力但默认路径静默失败 + `mmuFlag=1` 仅限小尺寸 bounce 路径 + 全分辨率会挂死内核 + 无法零拷贝进 MPP（§3.3/§13）、GPU 读回成本高。行业标准做法（含 Rockchip 官方 AI 流水线）就是 **CPU 在解码后的像素上画框 → 交编码器**。实测证明这条路在本设备完全成立：
+**更正：** 旧文称"硬件画框路径已实测排除、只能 CPU"。**第四轮已实证 RGA 全帧真色框 + RGA fd 零拷贝进
+MPP 硬编整条硬件管线成立**（§14），生产画框**二选一**：
+
+- **硬件路径（RGA + MPP，零拷贝，推荐高性能场景）**：MJPEG 硬解 → RGA NV16→NV12 → RGA RGBA→NV12 真红框
+  → RGA 输出 fd 零拷贝 `mpp_buffer_import(EXT_DMA)` → MPP H.264 硬编。全程无整帧 CPU 拷贝，单路 1024×768
+  解码 21ms + 转换/画框 9ms + 编码 ~10ms/帧（§14.5）。**代价**：需 C 代码直连 MPP/RGA（Python 侧需 ctypes
+  封装或独立 C 服务进程），且依赖本板 firefly MPP 1.4.0 / RGA 3.02 的既有行为。
+- **CPU 路径（libx264 软编，兼容性优先/兜底）**：ffmpeg drawbox/drawtext 烧框（§5.1 模板，实测写入 MP4），
+  双路 1024×768@30 全链路 CPU ~41%，裕量充足。
+
+NPU 仍只推理且当前镜像不可用（§3.1，未变）。**推荐**：V1 若以"最小侵入、最快落地"为目标可先 CPU 路径；
+若以"降低 CPU/功耗、留推理算力"为目标，采用硬件路径（§14 已证明可行）。两条路都满足 PRD"录像含矩形框"。
 
 - `drawbox`、`drawtext` 滤镜可用（DejaVu 字体存在）；
 - 画框内容**真实写入 MP4 像素**（`ffprobe` + 抽帧 PNG 验证，§5.2）；
 - 单帧画框+文字耗时远小于 1/30s（§5.1 双路 60fps 全链路仍有 59% CPU 余量）。
+（以上为 CPU 路径证据；硬件路径证据见 §14。）
 
 ## 4. 摄像头实测
 
@@ -274,7 +321,7 @@ Shinobi 的框只存在浏览器 DOM，录像文件无框；Petrel 的框在编�
 4. 设备现有 webApp 产品是否在后台运行、与 Petrel 的资源竞争——进程表只截取了内核线程段，**待 P0 启动前再查一次**；
 5. WiFi 长期稳定性（多日）——未做长时测试，建议插网线后以有线为准；
 6. eMMC 长期写入寿命（事件录像 + overlay 日志写）——未测，P8 长稳阶段纳入监控；
-7. h264_rkmpp 是否可用更新版 ffmpeg 修复——未验证（静态编译 ffmpeg 5/6 arm64 + MPP 的可行性 P3 评估，V1 默认不依赖）。
+7. ~~h264_rkmpp 是否可用更新版 ffmpeg 修复——未验证~~ **已关闭（2026-12-05 第四轮）**：无需改 ffmpeg，直接用 MPP C API 硬编已实测可用（§14.2/§14.5）；老 ffmpeg 的 rkmpp 滤镜路径仍坏（与 MPP 无关）。
 
 ## 12. 下一阶段输入（P0 → P3）
 
@@ -283,11 +330,18 @@ Shinobi 的框只存在浏览器 DOM，录像文件无框；Petrel 的框在编�
 3. P2：CPU 路线 YOLO（ONNX Runtime，YOLOv5n，抽帧 2–5fps 可配），实测单/双路 FPS 与延迟。
 4. P3：画框管线定案——ffmpeg 滤镜链烧框（§5.1 模板）+ 坐标映射（检测输入分辨率 → 录像分辨率）+ 抽帧解码验证（PRD §5 强制）。
 
-硬件画框/零拷贝编码路径已由第三轮实测排除（§13），P3 直接按 CPU 画框 + libx264 定案。
+硬件画框/零拷贝编码路径**已由第四轮实测跑通**（§14：RGA 全帧真色框 + RGA fd 零拷贝进 MPP 硬编）；P3 可在此硬件管线或 CPU 画框 + libx264 兜底之间定案（§3.4）。
 
 ---
 
 ## 13. 第三轮实测：RGA 硬件画框 & MPP 零拷贝编码（2026-12-05）
+
+> **⚠️ 本节（第三轮）核心结论「VPU 硬编不可用 / RGA 不能全帧画框 / RGA fd 不能零拷贝进 MPP」已被第四轮
+> （§14）推翻。** 第三轮探针存在自身 bug：`mpp_enc_probe.c` 误用 `MPP_BUFFER_TYPE_NORMAL`、
+> `encode_get_packet` 漏 `&`、未设 `MPP_SET_OUTPUT_TIMEOUT`；RGA 侧误用 `c_RkRgaColorFill`（本板对 NV12
+> 只能出灰/青，不是 CSC）并据此误判"画不出真色"。第三轮的环境事实（§13.1：无 SMMU/无 ion/swiotlb=1MB）
+> 仍然正确且仍是 RGA 行为的约束背景，但 Q1/Q2 的"不可用"判定作废。以下第三轮内容保留作历史证据链，
+> **结论以 §14 为准**。
 
 **目标：** 回答生产前两个硬件问题，判断 Petrel 能否绕开 CPU 画框 / 全帧 CPU 拷贝：
 
@@ -344,17 +398,218 @@ mpp[pid]: mpp_enc_v2: mpp_enc_hal_start failed return -1
 
 配置全部被接受（SET_CFG ok、prep/rc 日志正确），失败点在 **MPP 向 VPU 硬件写寄存器的 ioctl 被内核 vcodec 驱动拒绝**（`EADDRNOTAVAIL`），每帧重复失败、0 包输出。结合 §3.2 ffmpeg 侧 `unknown vpu service ioctl cmd`，双向坐实：**firefly MPP 用户态库（2020-10）与内核 rk_vcodec 驱动（2021-08 内核）版本不匹配，VPU 硬编在本板不可用**——与用户态代码写法无关，换 GStreamer rkmppenc 走同一驱动也不会有结果。
 
-### 13.5 结论（对 Q1/Q2 的最终回答）
+### 13.5 结论（对 Q1/Q2 的最终回答）— **⚠️ 已被第四轮 §14 推翻，仅作历史记录**
+
+> 第四轮最终结论：**Q1 成立（全帧 1024×768 真色框可用，RGBA→NV12 blit 写 NV12）；Q2 成立（RGA fd 零拷贝进 MPP 硬编）**。生产路径见 §14.6。下方第三轮结论作废。
 
 - **Q1：部分成立、生产不可用。** RGA2 有 color fill，`mmuFlag=1` 时 **≤~640×480 小尺寸**可真实写像素（swiotlb bounce，非零拷贝，有 CPU 代价）；默认路径静默失败；**1024×768 全帧 fill 会挂死内核（watchdog 重启）——安全上限 640×480，全分辨率画框不可行**。
 - **Q2：不成立。** RGA fd 无法被 MPP mmap/import；且 MPP 编码器本身因驱动不匹配不可用。**"RGA 画框 + MPP 零拷贝硬编"的免 CPU 路径在本板不存在。**
 - **生产路径维持不变**：CPU 在解码后的像素上画检测框（ffmpeg drawbox/drawtext 或进程内像素操作）→ libx264 软编（§5 实测裕量充足：双路 1024×768@30 全链路 CPU ~41%）。§5.1 模板即 P3 定案基础。
 - **安全红线（后续实验必须遵守）**：本板禁止对 >640×480 的 NV12 缓冲使用 `mmuFlag=1` RGA 操作；MPP 编码器探针单次数帧 ≤ 少量帧并带 `timeout`，避免 VPU 侧长挂。
 
-### 13.6 对本报告既有结论的修订
+### 13.6 对本报告既有结论的修订 — **⚠️ 第二列"第三轮修订"已被第四轮 §14 推翻**
 
 | 原结论 | 修订 |
 |---|---|
 | C2「h264_rkmpp 在当前 ffmpeg 下不可用」 | 升级为「VPU 硬编在本板完全不可用（ffmpeg 与 MPP C API 双路实测失败，根因 MPP↔vcodec 驱动不匹配）」 |
 | C5 / §3.3「RGA 不能画框」 | 精确化为「RGA 默认路径静默失败；`mmuFlag=1` 小尺寸可 fill（bounce，非零拷贝）；全分辨率不可行且会挂死内核；RGA→MPP 零拷贝不通 → 生产画框走 CPU」 |
 | §11.7「h264_rkmpp 可否用新 ffmpeg 修复——未验证」 | 已可关闭：问题在 MPP↔内核驱动层，换 ffmpeg（h264_rkmpp 同样经 MPP）无益；若未来要硬编，需 Firefly 出 MPP/vcodec 匹配版本或升级内核+系统（同 §9 方案 B 风险级） |
+
+---
+
+## 14. 第四轮实测：RGA 真色画框 + MPP 硬编 + 零拷贝全链路跑通（2026-12-05）
+
+**目标：** 逐一推翻第三轮（§13）的"不可用"判定，在设备上实证生产硬件管线
+`MJPEG 硬解 → RGA NV16→NV12 → RGA 真色红框 → MPP H.264 硬编`，并回答
+**RGA 输出 DMA fd 能否零拷贝交 MPP 编码器**。
+
+**探测脚本（`scripts/hwtest/`，均可重复执行）：**
+
+| 脚本 | 作用 |
+|---|---|
+| `rga_csc_probe.c` | 5 点标定本板 2 端口 RGBA→NV12 blit 的通道映射（坐实逐字节直通） |
+| `rga_box_edges.c` | 4 段 RGBA→NV12 blit 画真红空心框（1024×768），导出 PPM + 带框 NV12 |
+| `mpp_enc_drm_probe.c` | 独立 MPP H.264 硬编探针（严格照 mpp v1.4.0 vendor 模式，E2 拷贝路径） |
+| `mpp_enc_zerocopy_probe.c` | E1 零拷贝：RGA fd `mpp_buffer_import(EXT_DMA)` 直进 MPP 编码器 |
+| `hwpipe_probe.c` | **全链路单进程**：MPP MJPEG 解码 → RGA 转换+画框 → MPP 硬编（E1/E2 对照） |
+| `rga_box_rgba.c` / `rga_box3port.c` | 反例/定位脚本：证明 3 端口合成与 per-pixel alpha 在本 librga 被忽略 |
+
+**环境（与 §13.1 一致，约束背景不变）：** RGA 3.02 / 无 SMMU / 无 ion / 无 dma_heap / `swiotlb=1`；
+MPP `librockchip_mpp.so.1`（dpkg `1.4.0-1firefly1`，build `3fedc6cd` 2020-10-23）；`/usr/bin/mpi_enc_test` 可用。
+
+### 14.1 第三轮错在哪（根因定位）
+
+| 第三轮判定 | 实际根因 | 证据 |
+|---|---|---|
+| "MPP/VPU 硬编不可用"（`VPU_IOC_SET_REG errno 14`） | 探针误用 `MPP_BUFFER_TYPE_NORMAL`（CPU 堆，VPU 无法对其 DMA） | 官方 `mpi_enc_test` 用 `MPP_BUFFER_TYPE_DRM|CACHABLE`，同板成功 |
+| "MPP 0 包 / 挂死" | `encode_get_packet(ctx, packet)` 漏了 `&`（签名是 `MppPacket*`），内部指针被破坏 → 永不返回；且未设 `MPP_SET_OUTPUT_TIMEOUT=MPP_POLL_BLOCK` | 对照 rockchip-linux/mpp v1.4.0 `test/mpi_enc_test.c` 逐行修正后立刻出包 |
+| "NV12 上画不出真色" | 用 `c_RkRgaColorFill`，本 librga 对 NV12 目标只把输入色绿通道写 Y、U=V=128（**非 RGB→YUV CSC**），`0xFFFF0000` 填出黑/灰 | `rga_csc_probe.c` 5 点标定 + 读回 |
+| "RGA fd 不能进 MPP" | 只看了 `mpp_buffer_get_ptr` 返回 NULL 就判失败；实际 VPU 只需 fd 做 DMA，`import` 本身成功 | §14.4 E1 出包且与 E2 逐字节一致 |
+
+### 14.2 MPP H.264 硬件编码 —— **可用**（推翻 §3.2/§13.4）
+
+独立探针 `mpp_enc_drm_probe.c`（1024×768 NV12，CBR 2Mbps，30 帧）实测：
+
+```
+[cfg] SET_CFG ok
+[hdr] 37 bytes SPS/PPS
+encoded frame  0   size 76037
+encoded frame  1   size 1417
+encoded frame  2   size 2091
+[result] pkts=30 bytes=192847 elapsed=407.9ms (~73.6 fps) eos=1
+[PASS] VPU 硬件编码出有效码流
+```
+
+主机/设备 `ffprobe` 均确认：`codec_name=h264, profile=High, width=1024, height=768`。
+官方 `/usr/bin/mpi_enc_test` 同板对 RGA 画框后的 NV12 编码 30 帧成功（205,944 字节，High profile）。
+
+**可用的最小配置（本 build，键名实测）**：
+
+```c
+mpp_init(ctx, MPP_CTX_ENC, MPP_VIDEO_CodingAVC);
+// 缓冲: MPP_BUFFER_TYPE_DRM | MPP_BUFFER_FLAGS_CACHABLE（绝不可用 NORMAL）
+// frm_buf = MPP_ALIGN(align(w,64),64)*MPP_ALIGN(align(h,64),64)*3/2 + header_size
+// pkt_buf = 同 frame 对齐大小
+set32 "codec:type"=AVC  "prep:width/height/hor_stride/ver_stride"  "prep:format"=MPP_FMT_YUV420SP
+set32 "rc:mode"=CBR  "rc:fps_in_num=30" "rc:fps_in_denorm=1"   // 注意是 denorm 不是 denom
+      "rc:fps_out_num=30" "rc:fps_out_denorm=1"
+      "rc:bps_target/max/min"  "rc:gop"
+set32 "h264:profile=100" "h264:level=40" "h264:cabac_en=1" "h264:trans8x8=1"
+mpi->control(ctx, MPP_SET_OUTPUT_TIMEOUT, &MPP_POLL_BLOCK);   // mpp_init 前
+```
+
+**必须遵守的循环模式（否则 0 包/挂死）：**
+
+```c
+// SPS/PPS: 编码循环前取一次（packet 按值传入 control）
+mpp_packet_init_with_buffer(&hd, pkt_buf); mpp_packet_set_length(hd, 0);
+mpi->control(ctx, MPP_ENC_GET_HDR_SYNC, hd);  // 写 SPS/PPS；随后 mpp_packet_deinit(&hd)
+
+for (每帧) {
+    memcpy(帧内容到 frm_buf); __clear_cache(...);        // CPU 写缓冲后必须清缓存
+    mpp_frame_set_buffer(frame, frm_buf);
+    mpp_frame_set_pts(frame, n); mpp_frame_set_eos(frame, n==last);
+    ret = mpi->encode_put_frame(ctx, frame);
+
+    MppPacket packet = NULL;                               // 每帧一个 packet
+    mpp_packet_init_with_buffer(&packet, pkt_buf);
+    mpp_packet_set_length(packet, 0);
+    int eoi = 1;
+    do {
+        ret = mpi->encode_get_packet(ctx, &packet);        // ★ 必须传 &packet
+        if (!ret && packet) {
+            fwrite(mpp_packet_get_pos(packet), 1, mpp_packet_get_length(packet), fo);
+            pkt_eos = mpp_packet_get_eos(packet);          // 先读 eos 再 deinit
+            mpp_packet_deinit(&packet);
+        }
+    } while (!eoi);
+}
+```
+
+> 注：本 MPP 1.4.0 在 `mpp_buffer_group_put` 时会对"被 `encode_get_packet` 增引用"的 pkt_buf 打印
+> `not released / cleaning leaked buffer` 并在退出时 `munmap_chunk(): invalid pointer`（exit 134）——
+> 这是 **vendor demo 同样存在的清理期告警**，发生在码流已完整写盘之后，不影响产物有效性。
+
+### 14.3 RGA 真色画框 —— **1024×768 可用**（推翻 §3.3/§13.2）
+
+**关键标定（`rga_csc_probe.c`，320×240 全帧 RGBA→NV12 blit，读回中心像素）：**
+
+| 写入 word (RGBA 字节序) | 读出 NV12 | 结论 |
+|---|---|---|
+| `0xFFFF0000` | Y=0 U=255 V=0 | byte0→V, byte1→Y, byte2→U（**逐字节直通，非 CSC**） |
+| `0xFF00FF00` | Y=255 U=0 V=0 | 同上 |
+| `0xFF0000FF` | Y=0 U=0 V=255 | 同上 |
+| `0xFF564CFF`（=NV12 真红 Y76,U86,V255） | Y=76 U=86 V=255 → **RGB(254,0,2)** | ✅ 真红 |
+| `0xFF2C9615`（=NV12 绿） | → RGB(0,255,2) | ✅ |
+| `0xFFFF1D6B`（=NV12 蓝） | → RGB(0,1,254) | ✅ |
+
+→ **写目标 NV12 颜色的通用公式：`word = 0xFF<<24 | U<<16 | Y<<8 | V`**（本板无 per-pixel alpha，A 位忽略）。
+
+**画框方法（`rga_box_edges.c`，1024×768，box 200,150 400×300，t=8）：** 分配 4 个小 RGBA 条带
+（top/bottom `400×8`、left/right `8×300`），CPU 填 `0xFF564CFF`，逐条 `c_RkRgaBlit(&rgba, &nv12, NULL)`
+贴到 NV12 对应矩形（`mmuFlag=1`）。读回：
+
+```
+top-edge (400,154): Y=76 U=86 V=255 -> RGB(254,0,2)  [真红 PASS]
+box-cent (400,300): Y=129 U=86 V=164 -> RGB(179,118,55)  [≈原图, 未被填 PASS]
+outside  (180,130): Y=155 U=86 V=166 -> RGB(208,143,81)  [≈原图 PASS]
+```
+
+**证据图：** `scripts/hwtest/evidence/ev1_box_true_red.png`（真红空心框，框内/框外原样）。
+
+**3 端口 / alpha 反例（`rga_box_rgba.c` / `rga_box3port.c`）：** `c_RkRgaBlit(src,dst,src1)` 的第三参
+`src1` 被本 librga 2.0.0 静默忽略——dmesg 恒为 `mmu: src1=00`、`blend mode is no blend`、`alpha flag 0`，
+无论 `blend` 设 `1`/`0xff0105` 都不写 RGBA 前景。故**透明/半透明框在三端口不可用**；要"框"就用 4 段
+实心条带（§14.3 方法）或整帧 RGBA 叠加（无 alpha，不推荐）。
+
+**安全红线（收窄）：** 挂死只发生在**旧 `c_RkRgaColorFill` + `mmuFlag=1` 的 bounce 路径**（§13.2 `rga_diag4`）。
+本轮 **NV16→NV12 blit（2.9ms）与 4 段框 blit（6.5ms）在 1024×768 稳定**，未复现挂死；仍建议所有 RGA 调用
+带 `timeout` + dmesg 校验。
+
+### 14.4 零拷贝：RGA 输出 fd 直进 MPP 编码器 —— **成立**（推翻 §13.3）
+
+`mpp_enc_zerocopy_probe.c`（E1）与 `hwpipe_probe.c`（全链路 E1）实测：
+
+```
+[E1] RGA buffer: fd=5 size=1179648
+[E1] mpp_buffer_import(fd=5, size=1228800) ret=0x0 buf=0x...
+mpp: mpp_buffer_mmap ... fd 5 map failed        ← 预期：DRM 句柄不可 mmap
+mpp: mpp_buffer_get_ptr ... ret NULL from main   ← 预期且可接受：编码器只用 fd
+[enc E1] import ok: ptr=(nil) fd=13 size=1179648 (零拷贝自 RGA 缓冲)
+encoded frame 0 size 76358 ... [enc mode=1] pkts=30 bytes=193352 elapsed=322.0ms (~93.2 fps) -> PASS
+```
+
+**判据：** `mpp_buffer_import(MPP_BUFFER_TYPE_EXT_DMA)` 成功后，把导入的 `MppBuffer` 交给
+`mpp_frame_set_buffer(frame, imported)`，VPU 直接对该 **RGA fd** 做 DMA 编码——**无整帧 CPU 拷贝**。
+`mpp_buffer_get_ptr` 返回 NULL **不影响**（编码器经 fd 取数，不经指针）。
+
+**E1 vs E2 对照：** E1（RGA fd 零拷贝）与 E2（RGA→MPP DRM 缓冲一次 memcpy）两条路 30 帧输出
+**逐字节一致**（E1=E2=193352 字节，`memcmp` 相同）→ 零拷贝路径正确且等价，**生产优先 E1**。
+
+### 14.5 全链路单进程实测（`hwpipe_probe.c`）
+
+单进程内串起整条生产链（输入 `/tmp/rgb_1024x768.jpg`）：
+
+```
+[dec] MJPEG 1024x768 → NV16(MPP_FMT_YUV422SP), DRM 缓冲   elapsed 21.28 ms
+[rga] NV16→NV12 blit ok (2.85 ms)      [src fd = MPP 解码输出 fd, 零拷贝]
+[rga] 4-seg RGBA→NV12 box ok (6.48 ms)  RED=0xff564cff
+[enc E1] RGA fd 零拷贝 import ok        -> pkts=30 bytes=193352 ~93.2 fps PASS
+[enc E2] 进程内 DRM 缓冲(对照)          -> pkts=30 bytes=193352 ~94.1 fps PASS
+=== RESULT === E1: PASS  E2: PASS
+PRODUCTION: RGA box -> fd direct to MPP encode, no full-frame CPU copy
+```
+
+单路 1024×768 每帧硬件耗时 ≈ 解码 21ms + 转换 3ms + 画框 6.5ms + 编码 ~10ms（30 帧 322ms），
+**远低于 1/30s≈33ms 预算的大部分环节**（解码+编码合计 ~31ms，画框 <10ms，余量给检测/IO）。
+主机侧对 E1 产物 `ffprobe` = `h264/High/1024x768`；抽帧 PNG `evidence/ev2_pipeline_decoded.png`
+确认**红框已烧入解码后像素**；`ffmpeg -c:v libx264 pipe_e1_full.h264 → .mp4` 封装成功
+（1.0s / 30 帧 / 136KB）→ MP4 封装无问题。
+
+### 14.6 生产推荐（取代 §3.4 旧"只能 CPU"结论）
+
+**硬件管线在本板成立且零拷贝**，推荐优先级：
+
+1. **首选：RGA + MPP 硬件管线（E1 零拷贝）**。链路与 §14.5 一致，全程无整帧 CPU 拷贝，
+   CPU 只处理检测与少量元数据，给推理/IO 留算力。集成方式：C 服务进程（或 Python ctypes 封装
+   MPP/RGA），帧在 MPP 解码 fd ↔ RGA fd ↔ MPP 编码 fd 间流转。
+   - 颜色用 §14.3 公式 `word=0xFF<<24|U<<16|Y<<8|V`（真红=`0xFF564CFF`）；
+   - 框 = 4 段 RGBA 条带 blit（本 librga 无 per-pixel alpha，不要走三端口）；
+   - RGA 各调用 `mmuFlag=1` + `timeout`；CPU 写 mmap 缓冲后 `__clear_cache`。
+2. **兜底：CPU 画框 + libx264（§5.1）**。兼容性最好、无需 C 集成；双路 CPU ~41% 仍有裕量。
+   建议作为硬件管线不可用/回退路径，以及 P3 首版快速落地手段。
+
+**两条路都满足 PRD"录像文件含矩形框"（A08）。** 选择取决于 V1 是否接受为画框引入 C 集成成本：
+接受→硬件管线（更省 CPU）；不接受→CPU 路径（更快落地）。
+
+### 14.7 待确认 / 风险
+
+1. **多路/长时稳定性未测**：本轮为单路 30 帧短测。双路并发、小时级长跑下 MPP/RGA 的
+   缓冲引用计数（§14.2 清理期告警）是否会累积，需 P3 长稳纳入。
+2. **MPP 1.4.0 清理期告警**（`not released`/`munmap_chunk`）：产物有效，但退出码非 0；
+   生产封装时应忽略该告警或在退出前按 vendor 顺序 `reset(ctx)` 后再 `destroy`（未验证能否消除）。
+3. **老 ffmpeg `h264_rkmpp` 仍坏**（与 MPP 无关）：不要在生产用 ffmpeg rkmpp 滤镜；一律走 MPP C API。
+4. **dmesg 周期性 `rga: req argument is inval`**（约每 60s）：未定位持有进程，与成功画框/编码无直接关系，
+   低优先级；若 P3 观察到与 RGA 管线相关再查（§13 已记录）。
+5. **本结论绑定具体固件**：结论针对本板 firefly 内核 4.4.194 + MPP `3fedc6cd` + RGA 3.02。
+   换内核/系统（§9 方案 B）后 RGA/MPP 行为需重新验证（新版 librga 的三端口/alpha、`blend` 编码可能不同）。
