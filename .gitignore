@@ -15,6 +15,12 @@ recordings/
 *.rknn
 *.pt
 *.engine
+*.npz
+
+# vendor / 第三方工具树（设备驱动、转换工具、示例库；本机安装产物，不入库）
+scripts/RK3399Pro_npu/
+scripts/rknn-toolkit/
+scripts/rockchip-librga-demo/
 
 # 运行时
 logs/

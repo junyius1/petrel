@@ -1,15 +1,28 @@
+/*
+ * uds_server — petrel-pipe 的 Unix domain socket 服务
+ *
+ * 帧协议见 common/proto.h：[1B type][4B BE length][payload]
+ * P1: PRT_STATS / PRT_PING（JSON 应答）
+ * P3: PRT_SET_BOXES（JSON 请求 -> JSON 应答；写 hwpipe 框队列）
+ *     PRT_REQUEST_FRAME（JSON 请求 -> 裸 NV12 二进制应答，非 JSON）
+ *
+ * 非阻塞集成到主循环（poll 确认 accept 可读后调用 handle，单客户端串行）。
+ */
 #include "uds_server.h"
 
 #include <errno.h>
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "common/proto.h"
+#include "hwpipe.h"
 
 #define HDR_LEN 5
 #define MAX_PAYLOAD (1u << 20)
@@ -20,32 +33,109 @@ struct uds_server {
     uint64_t requests;
 };
 
-/* 构造 response：{ok:true, ...extra} 或 {ok:false,error:...} */
-static void reply(uds_server_t *s, int cfd, int type, int ok, const char *err,
-                  const char *extra_json) {
+/* JSON 应答（extra_json 形如 ",\"k\":v" 或 NULL） */
+static void reply_json(int cfd, int type, int ok, const char *err,
+                       const char *extra_json) {
     char payload[2048];
     if (ok) {
-        snprintf(payload, sizeof payload, "{\"ok\":true,%s}",
-                 extra_json ? extra_json + 1 : "");// extra_json 形如 ",\"k\":v" 或 NULL
+        /* extra_json 约定以 ',' 开头（如 ",\"k\":v"）；无 extra 时不得留尾逗号
+         * （"{"ok":true,}" 是非法 JSON，曾使 PING 应答不可解析） */
+        if (extra_json && extra_json[0])
+            snprintf(payload, sizeof payload, "{\"ok\":true%s}", extra_json);
+        else
+            snprintf(payload, sizeof payload, "{\"ok\":true}");
     } else {
-        snprintf(payload, sizeof payload, "{\"ok\":false,\"error\":\"%s\"}", err ? err : "unknown");
+        snprintf(payload, sizeof payload, "{\"ok\":false,\"error\":\"%s\"}",
+                 err ? err : "unknown");
     }
     uint32_t len = (uint32_t)strlen(payload);
     uint8_t hdr[HDR_LEN];
     hdr[0] = (uint8_t)type;
     hdr[1] = (len >> 24) & 0xff; hdr[2] = (len >> 16) & 0xff;
     hdr[3] = (len >> 8) & 0xff;  hdr[4] = len & 0xff;
-    (void)s;
     send(cfd, hdr, HDR_LEN, 0);
     send(cfd, payload, len, 0);
 }
 
-static long cfg_ms(const cconfig_t *cfg, const char *key, long def) {
-    return cfg ? cconfig_geti(cfg, key, def) : def;
+/* 二进制应答（request_frame 的裸 NV12） */
+static void reply_raw(int cfd, int type, const void *data, size_t len) {
+    uint8_t hdr[HDR_LEN];
+    hdr[0] = (uint8_t)type;
+    hdr[1] = (len >> 24) & 0xff; hdr[2] = (len >> 16) & 0xff;
+    hdr[3] = (len >> 8) & 0xff;  hdr[4] = len & 0xff;
+    size_t off = 0;
+    if (send(cfd, hdr, HDR_LEN, 0) != HDR_LEN) return;
+    while (off < len) {
+        ssize_t n = send(cfd, (const char *)data + off, len - off, 0);
+        if (n <= 0) return;
+        off += (size_t)n;
+    }
+}
+
+/* 从 JSON 提取 "key":number（容忍 ":" 后空白）。失败 0。 */
+static int json_num(const char *s, const char *key, long *out) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\":", key);
+    const char *k = strstr(s, pat);
+    if (!k) return 0;
+    k += strlen(pat);
+    while (*k == ' ' || *k == '\t') k++;
+    char *end = NULL;
+    long v = strtol(k, &end, 10);
+    if (end == k) return 0;
+    *out = v;
+    return 1;
+}
+
+/* "boxes":[{...},{...}] 解析（JSON，键序不敏感，容忍 ":" 后空白；
+ * 忽略非 x/y/w/h 键如 conf）。返回框数；无 "boxes" 键返回 -1。 */
+static int parse_boxes(const char *s, hwpipe_box_t *out, int maxn) {
+    const char *k = strstr(s, "\"boxes\":");
+    if (!k) return -1;
+    k += strlen("\"boxes\":");
+    while (*k == ' ' || *k == '\t') k++;
+    if (*k != '[') return -1;
+    k++;
+    int n = 0;
+    while (*k && n < maxn) {
+        while (*k && *k != '{') k++;
+        if (!*k) break;
+        k++;   /* '{' */
+        int x = 0, y = 0, w = 0, h = 0;
+        while (*k && *k != '}') {
+            while (*k && *k != '"') k++;
+            if (!*k) break;
+            k++;
+            char key[16];
+            int kn = 0;
+            while (*k && *k != '"' && kn < (int)sizeof key - 1) key[kn++] = *k++;
+            key[kn] = 0;
+            while (*k && *k != ':') k++;
+            if (*k == ':') k++;
+            while (*k == ' ' || *k == '\t') k++;
+            long v = 0;
+            if (*k >= '0' || *k == '-') v = strtol(k, (char **)&k, 10);
+            if (strcmp(key, "x") == 0)       x = (int)v;
+            else if (strcmp(key, "y") == 0)  y = (int)v;
+            else if (strcmp(key, "w") == 0)  w = (int)v;
+            else if (strcmp(key, "h") == 0)  h = (int)v;
+            /* 其它键（如 conf）：值已读，忽略 */
+        }
+        if (*k == '}') k++;
+        out[n].x = x; out[n].y = y; out[n].w = w; out[n].h = h;
+        out[n].expire_ms = 0;
+        n++;
+        /* 跨到下一对象或数组尾（原实现遇 "},{" 序列只解析第一个框） */
+        while (*k && *k != ',' && *k != ']') k++;
+        if (*k == ']') break;
+        if (*k == ',') k++;
+    }
+    return n;
 }
 
 int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
-                      long reconnect_interval_ms, const cconfig_t *cfg) {
+                      long reconnect_interval_ms, const cconfig_t *cfg,
+                      hwpipe_t *pipe, recorder_t *rec) {
     struct sockaddr_un addr; socklen_t alen = sizeof addr;
     int cfd = accept(s->lfd, (struct sockaddr *)&addr, &alen);
     if (cfd < 0) return 0;
@@ -63,7 +153,7 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
                    ((uint32_t)hdr[3] << 8) | (uint32_t)hdr[4];
     if (len > MAX_PAYLOAD) { close(cfd); return -1; }
 
-    /* 读 payload（P1 只消费 stats/ping，payload 可为空） */
+    /* 读 payload（P3 起 set_boxes/request_frame 需要） */
     char *buf = NULL;
     if (len > 0) {
         buf = (char *)malloc(len + 1);
@@ -75,15 +165,13 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             got += (size_t)r;
         }
         buf[len] = 0;
-        (void)buf;   /* P1：忽略请求 payload */
-        free(buf);
     }
 
     s->requests++;
 
     switch (type) {
     case PRT_PING: {
-        reply(s, cfd, PRT_PING, 1, NULL, NULL);
+        reply_json(cfd, PRT_PING, 1, NULL, NULL);
         break;
     }
     case PRT_STATS: {
@@ -95,6 +183,14 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
         else if (age < 0)                status = "awaiting-first-frame";
         else if (age > cap->watchdog_ms) status = "stale";
         else                             status = "open";
+        double dec_ms = 0, rga_ms = 0, enc_ms = 0;
+        uint64_t enc_frames = 0, dec_frames = cap->frames_captured;
+        int nboxes = 0;
+        if (pipe) {
+            hwpipe_stage_ms(pipe, &dec_ms, &rga_ms, &enc_ms);
+            enc_frames = hwpipe_frames_encoded(pipe);
+            nboxes = hwpipe_active_boxes(pipe);
+        }
         snprintf(extra, sizeof extra,
             ",\"cam\":\"%s\",\"running\":%s,\"status\":\"%s\","
             "\"frames_captured\":%llu,\"frames_dropped\":%llu,"
@@ -102,7 +198,10 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             "\"fps_avg\":%.2f,\"last_frame_age_ms\":%ld,"
             "\"watchdog_ms\":%d,\"reconnect_interval_ms\":%ld,"
             "\"width\":%u,\"height\":%u,\"fps_target\":%u,"
-            "\"devpath\":\"%s\"",
+            "\"devpath\":\"%s\","
+            "\"frames_encoded\":%llu,\"frames_decoded_hw\":%llu,"
+            "\"stage_ms\":{\"decode\":%.2f,\"rga\":%.2f,\"encode\":%.2f},"
+            "\"boxes_active\":%d,\"pipeline\":\"%s\"",
             cam, running ? "true" : "false", status,
             (unsigned long long)cap->frames_captured,
             (unsigned long long)cap->frames_dropped,
@@ -110,17 +209,128 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             (unsigned long long)cap->errors,
             v4l2_cap_fps(cap), age,
             cap->watchdog_ms, reconnect_interval_ms,
-            cap->width, cap->height, (uint32_t)cfg_ms(cfg, "capture.fps", 30),
-            cap->devpath);
-        reply(s, cfd, PRT_STATS, 1, NULL, extra);
+            cap->width, cap->height,
+            (uint32_t)(cfg ? cconfig_geti(cfg, "capture.fps", 30) : 30),
+            cap->devpath,
+            (unsigned long long)enc_frames,
+            (unsigned long long)dec_frames,
+            dec_ms, rga_ms, enc_ms, nboxes,
+            pipe ? "on" : "off");
+        reply_json(cfd, PRT_STATS, 1, NULL, extra);
+        break;
+    }
+    case PRT_SET_BOXES: {
+        if (!pipe) {
+            reply_json(cfd, PRT_SET_BOXES, 0, "pipeline off", NULL);
+            break;
+        }
+        hwpipe_box_t boxes[HWPIPE_MAX_BOXES];
+        long ttl = 1000;
+        int n = -1;
+        if (buf) {
+            json_num(buf, "ttl_ms", &ttl);
+            n = parse_boxes(buf, boxes, HWPIPE_MAX_BOXES);
+        }
+        if (n < 0) {
+            reply_json(cfd, PRT_SET_BOXES, 0, "bad payload", NULL);
+            break;
+        }
+        hwpipe_set_boxes(pipe, boxes, n, (uint64_t)ttl);
+        char extra[64];
+        snprintf(extra, sizeof extra, ",\"boxes\":%d,\"ttl_ms\":%ld", n, ttl);
+        reply_json(cfd, PRT_SET_BOXES, 1, NULL, extra);
+        break;
+    }
+    case PRT_REQUEST_FRAME: {
+        if (!pipe) {
+            reply_json(cfd, PRT_REQUEST_FRAME, 0, "pipeline off", NULL);
+            break;
+        }
+        long want_w = 640, want_h = 480;
+        if (buf) {
+            json_num(buf, "width", &want_w);
+            json_num(buf, "height", &want_h);
+        }
+        if (want_w != 640 || want_h != 480) {
+            reply_json(cfd, PRT_REQUEST_FRAME, 0, "only 640x480 supported", NULL);
+            break;
+        }
+        static uint8_t nv12_buf[640 * 480 * 3 / 2];
+        if (hwpipe_latest_nv12(pipe, nv12_buf, sizeof nv12_buf) != 0) {
+            reply_json(cfd, PRT_REQUEST_FRAME, 0, "no frame yet", NULL);
+            break;
+        }
+        reply_raw(cfd, PRT_REQUEST_FRAME, nv12_buf, sizeof nv12_buf);
+        break;
+    }
+    case PRT_START_REC: {
+        if (!rec) {
+            reply_json(cfd, PRT_START_REC, 0, "recorder unavailable", NULL);
+            break;
+        }
+        if (rec->active) {
+            reply_json(cfd, PRT_START_REC, 0, "already recording", NULL);
+            break;
+        }
+        const char *rec_root = cfg ? cconfig_get(cfg, "recording.dir",
+                                                 "/opt/petrel/data/recordings") : "/opt/petrel/data/recordings";
+        char event[32] = "rec";
+        if (buf) {
+            /* 容忍 "event" 冒号后空白（协议允许 JSON 任意排版；生产用 proto.py
+             * compact，但 UDS 应健壮） */
+            const char *e = strstr(buf, "\"event\"");
+            if (e) {
+                e += strlen("\"event\"");
+                while (*e == ' ' || *e == ':' || *e == '\t') e++;
+                if (*e == '"') e++;
+                int en = 0;
+                while (*e && *e != '"' && en < (int)sizeof event - 1) event[en++] = *e++;
+                event[en] = 0;
+            }
+        }
+        /* SPS/PPS：MPP 首帧已发过；若 start_rec 晚于首帧，raw 开头必须补写 */
+        uint8_t sps[256];
+        size_t sps_sz = pipe ? hwpipe_enc_hdr(pipe, sps, sizeof sps) : 0;
+        long enc_fps = cfg ? cconfig_geti(cfg, "pipeline.encode.fps", 30) : 30;
+        if (recorder_start(rec, rec_root, cam, event, (int)enc_fps, sps, sps_sz) != 0) {
+            reply_json(cfd, PRT_START_REC, 0, "recorder_start failed", NULL);
+            break;
+        }
+        char extra[400];
+        snprintf(extra, sizeof extra, ",\"file\":\"%s\"", rec->mp4_path);
+        reply_json(cfd, PRT_START_REC, 1, NULL, extra);
+        break;
+    }
+    case PRT_STOP_REC: {
+        if (!rec) {
+            reply_json(cfd, PRT_STOP_REC, 0, "recorder unavailable", NULL);
+            break;
+        }
+        if (!rec->active) {
+            reply_json(cfd, PRT_STOP_REC, 0, "not recording", NULL);
+            break;
+        }
+        char final[400] = {0};
+        if (recorder_stop(rec, final, sizeof final) != 0) {
+            reply_json(cfd, PRT_STOP_REC, 0, "recorder_stop failed", NULL);
+            break;
+        }
+        char extra[500];
+        snprintf(extra, sizeof extra,
+                 ",\"file\":\"%s\",\"bytes\":%llu,\"duration_ms\":%lld",
+                 final, (unsigned long long)rec->bytes_raw,
+                 (long long)((time(NULL) - rec->start_unix) * 1000));
+        reply_json(cfd, PRT_STOP_REC, 1, NULL, extra);
         break;
     }
     default: {
-        char msg[64]; snprintf(msg, sizeof msg, "unsupported type %d", type);
-        reply(s, cfd, type, 0, msg, NULL);
+        char msg[64];
+        snprintf(msg, sizeof msg, "unsupported type %d", type);
+        reply_json(cfd, type, 0, msg, NULL);
         break;
     }
     }
+    free(buf);
     close(cfd);
     return 0;
 }

@@ -12,6 +12,8 @@
 
 #include "v4l2_capture.h"
 #include "cconfig.h"
+#include "hwpipe.h"
+#include "recorder.h"
 
 typedef struct uds_server uds_server_t;
 
@@ -23,10 +25,13 @@ void          uds_server_stop(uds_server_t *s);
 int uds_server_fd(const uds_server_t *s);
 
 /*
- * 处理一次客户端请求（poll 已确认可读）。阻塞读完整一帧，回一帧 JSON。
- * stats 由 cap 填充。返回 0=正常处理/断开，-1=协议错误（已断开连接）。
+ * 处理一次客户端请求（poll 已确认可读）。阻塞读完整一帧，回一帧。
+ * P1: stats/ping。P3: set_boxes（写 hwpipe 框队列）、request_frame
+ * （hwpipe 最近一帧 640x480 NV12 裸字节）、start_rec/stop_rec（frag MP4）。
+ * 返回 0=正常处理/断开，-1=协议错误（已断开连接）。
  */
 int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
-                      long reconnect_interval_ms, const cconfig_t *cfg);
+                      long reconnect_interval_ms, const cconfig_t *cfg,
+                      hwpipe_t *pipe, recorder_t *rec);
 
 #endif

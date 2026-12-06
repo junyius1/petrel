@@ -95,7 +95,9 @@ const char *cconfig_get(const cconfig_t *c, const char *key, const char *def) {
 long cconfig_geti(const cconfig_t *c, const char *key, long def) {
     const char *v = cconfig_get(c, key, NULL);
     if (!v || !*v) return def;
-    return strtol(v, NULL, 10);
+    /* base 0：自动识别 0x 十六进制（如 box_color_word: 0xff2c9615）/ 十进制。
+     * 旧版用 base 10，"0xff2c9615" 被解析成 0 —— 曾导致绿框自检读回全 0。 */
+    return strtol(v, NULL, 0);
 }
 
 double cconfig_getd(const cconfig_t *c, const char *key, double def) {

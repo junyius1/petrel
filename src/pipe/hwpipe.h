@@ -1,0 +1,69 @@
+/*
+ * hwpipe — 全硬件视频管线（P3）：MPP MJPEG 解码 -> RGA NV16->NV12 ->
+ * RGA 绿框 -> MPP H.264 硬编（E1 零拷贝 import RGA fd）。
+ *
+ * 单线程、无内部锁：所有调用来自 petrel-pipe 主循环（poll 驱动）。
+ * 每帧一次 feed()：解码一帧 MJPG；若解码器就绪，转换+画框+编码一帧。
+ *
+ * 已实证基础（hwpipe_live_probe.c / hwpipe_probe.c，HARDWARE_COMPATIBILITY.md §14）：
+ *   - MPP MJPEG 解码输出 NV16 (MPP_FMT_YUV422SP)，DRM buffer
+ *   - RGA NV16->NV12 blit 2.9ms；4 段 RGBA->NV12 画真绿框 6.5ms
+ *     （本板 librga RGBA->NV12 逐字节直通：NV12.B=V, G=Y, R=U）
+ *   - mpp_buffer_import(MPP_BUFFER_TYPE_EXT_DMA, rga_fd) 直进编码器（零拷贝）
+ *   - 编码器成熟模式：一次 put_frame + 恰好一次 get_packet（&packet 传址）。
+ *     切勿 while(!eos) 循环取包（eos 仅流结束为真，中途永久阻塞）。
+ *   - MPP 1.4.0 退出期 buffer 告警会 abort（R6，§14.7.2）：daemon 长驻，
+ *     仅 SIGTERM 时走 _exit(0) 路径（ffmpeg 子进程 SIGTERM 先于本进程）。
+ */
+#ifndef PETREL_HWPIPE_H
+#define PETREL_HWPIPE_H
+
+#include <stdint.h>
+#include <sys/types.h>
+
+#define HWPIPE_MAX_BOXES 16
+
+typedef struct {
+    int x, y, w, h;      /* 1024x768 像素坐标 */
+    uint64_t expire_ms;  /* 0 = 常驻 */
+} hwpipe_box_t;
+
+typedef struct hwpipe hwpipe_t;
+
+/* 初始化（解码器/编码器/RGA NV12 缓冲/绿框自检）。失败 NULL 并打印原因。
+ * box_color: RGBA word，逐字节直通到 NV12 的 (B,G,R)（绿 = 0xFF2C9615）。
+ * bitrate_kbps/fps 来自 config。 */
+hwpipe_t *hwpipe_init(int w, int h, uint32_t box_color, int bitrate_kbps,
+                      int fps, uint64_t *selfcheck_yuv);
+void      hwpipe_uninit(hwpipe_t *p);
+
+/* 喂入一帧 MJPG（V4L2 DMA 缓冲，调用方保证本次调用期间有效）。
+ * 返回 1 = 本帧完成解码+转换+画框+编码出包；0 = 解码中/排队；-1 = 硬错误。 */
+int  hwpipe_feed(hwpipe_t *p, const uint8_t *mjpg, size_t mjpg_sz);
+
+/* 设置全部检测框（整体替换）。ttl_ms 内保持，过期清除。 */
+void hwpipe_set_boxes(hwpipe_t *p, const hwpipe_box_t *boxes, int n, uint64_t ttl_ms);
+/* 当前未过期框数（stats 用）。 */
+int  hwpipe_n_boxes(const hwpipe_t *p);
+int  hwpipe_active_boxes(const hwpipe_t *p);   /* TTL 内、实际会绘制的框数 */
+
+/* 编码包回调（copy-mux 写入）。user 透传。 */
+typedef void (*hwpipe_packet_cb)(const uint8_t *data, size_t len, void *user);
+void hwpipe_set_packet_cb(hwpipe_t *p, hwpipe_packet_cb cb, void *user);
+
+/* 取最近一帧的 NV12 数据（request_frame 用）：dst 至少 w*h*3/2 字节。
+ * 返回 0 成功，-1 尚无解码帧。NV12：Y w*h + UV (w/2)*(h/2) 交错。 */
+/* 编码器 SPS/PPS 头（enc_get_hdr 时缓存；recorder start 补写 raw 开头用）。
+ * 返回字节数；尚未产出时 0。 */
+size_t hwpipe_enc_hdr(const hwpipe_t *p, uint8_t *dst, size_t dst_sz);
+int  hwpipe_latest_nv12(const hwpipe_t *p, uint8_t *dst, size_t dst_sz);
+
+/* 最近一帧的 NV12 宽度（request_frame 降采样源尺寸，= 采集分辨率）。 */
+int  hwpipe_width(const hwpipe_t *p);
+int  hwpipe_height(const hwpipe_t *p);
+
+/* 统计：累计帧数 / 解码-转换-编码平均耗时（ms）。 */
+uint64_t hwpipe_frames_encoded(const hwpipe_t *p);
+void     hwpipe_stage_ms(const hwpipe_t *p, double *dec, double *rga, double *enc);
+
+#endif

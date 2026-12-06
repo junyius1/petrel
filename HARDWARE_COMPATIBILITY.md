@@ -604,12 +604,50 @@ PRODUCTION: RGA box -> fd direct to MPP encode, no full-frame CPU copy
 
 ### 14.7 待确认 / 风险
 
-1. **多路/长时稳定性未测**：本轮为单路 30 帧短测。双路并发、小时级长跑下 MPP/RGA 的
-   缓冲引用计数（§14.2 清理期告警）是否会累积，需 P3 长稳纳入。
-2. **MPP 1.4.0 清理期告警**（`not released`/`munmap_chunk`）：产物有效，但退出码非 0；
-   生产封装时应忽略该告警或在退出前按 vendor 顺序 `reset(ctx)` 后再 `destroy`（未验证能否消除）。
+1. ~~多路/长时稳定性未测~~ → **P3 已测**：单路带框长跑 + 双路并发均通过；但
+   **发现并修复 3 处长跑泄漏/耗尽**（MPP 池、RGA strip fd、MPP 解码 packet），详见 §14.8。
+2. **MPP 1.4.0 清理期告警**（`not released`/`munmap_chunk`）：产物有效，但退出码非 0。
+   P3 生产方案（已验证）：daemon 长驻不 create/destroy MPP 上下文；SIGTERM 收尾先停录像
+   （ffmpeg 子进程先正常退出），再 `_exit(0)` 跳过 MPP/RGA 静态析构。
 3. **老 ffmpeg `h264_rkmpp` 仍坏**（与 MPP 无关）：不要在生产用 ffmpeg rkmpp 滤镜；一律走 MPP C API。
 4. **dmesg 周期性 `rga: req argument is inval`**（约每 60s）：未定位持有进程，与成功画框/编码无直接关系，
    低优先级；若 P3 观察到与 RGA 管线相关再查（§13 已记录）。
 5. **本结论绑定具体固件**：结论针对本板 firefly 内核 4.4.194 + MPP `3fedc6cd` + RGA 3.02。
    换内核/系统（§9 方案 B）后 RGA/MPP 行为需重新验证（新版 librga 的三端口/alpha、`blend` 编码可能不同）。
+
+### 14.8 P3 生产集成实测：长跑稳定性的 3 处隐藏泄漏/耗尽（2026-12-06）
+
+§14 的 PoC 均为"跑几十帧即退出"的探针，未触发长跑问题。P3 把管线做成长驻 daemon 后，
+下列 3 处逐一暴露并修复——**任何复用本板 MPP/RGA 的生产代码都必须避开**：
+
+1. **MPP buffer 池 `mpp_buffer_get` 每帧新分配、归还后不复用**（最隐蔽）。
+   每帧 `mpp_buffer_get` 取新 buffer、用完 `mpp_buffer_put`，表面引用计数正确，
+   但 MPP 1.4.0 的 pool 不复用已归还的物理块 → `VmSize` 线性增长（解码 in+out、
+   编码输出包三处叠加，实测 ~1MB/帧，daemon 稳态 ~33MB/s，1–2 分钟即 OOM）。
+   probe 跑 80 帧同样可见 VmSize 增长（RSS 稳定，纯地址空间/DRM-CMA 侧）。
+   **修法：固定 buffer + 轮转**——解码输入 1 个常驻、输出 NV16 2 个轮转（延迟一帧
+   消费需 2 个）、编码输出包 3 个轮转；热路径完全不调 `mpp_buffer_get`。
+   修后 60s+ 带框运行 VmSize/VmRSS 恒定。
+2. **RGA `c_RkRgaFree` 每次泄漏 1 个 fd**（per-strip alloc/free 画框必踩）。
+   画框若每条 strip 都 `c_RkRgaGetAllocBuffer`+`c_RkRgaFree`，`c_RkRgaFree` 并不
+   `close` 之前 `c_RkRgaGetBufferFd` 返回的 fd → fd 线性泄漏（`rga_fdleak.c` 实测：
+   60 次 alloc/free = +60 fd）。画框长跑（8s ≈ 464 条 strip）逼近 `ulimit -n`（1024）
+   后 `pipe: Too many open files`，启动录像失败。
+   **修法：固定 2048×8 / 8×2048 RGBA 条池**（覆盖 1024×768 全尺寸），整程零
+   alloc/free；`rga_draw_strip` 用 src rect 从池裁出 `ew×eh`（纯色缩放无损）。
+3. **MPP 解码成功路径漏 `mpp_packet_deinit`**。失败路径都 deinit 了，成功路径忘了；
+   packet 持有 `in_buf` 的引用，不 deinit → in_buf 永不真正归还，与 (1) 叠加放大。
+
+其余 P3 生产坑（非 §14 硬件结论范畴，一并记录，详见 docs/P3_ACCEPTANCE.md）：
+- **录像不能用"raw 文件 + ffmpeg `-f h264` 读文件"**：ffmpeg 文件 demuxer 不 tail
+  追加，读到当前 EOF 即判定输入结束退出（560KB raw 只产出 778B 空壳）。
+  **改匿名管道 `-i pipe:0`**（父进程写、ffmpeg 读、关写端=EOF）；此设计还让
+  `kill -9` 时内核关闭 daemon 写端 → ffmpeg 收 EOF 自行 finalize frag，无孤儿进程。
+- **MPP SPS/PPS 在首帧就发出**：晚于首帧的 `start_rec` 流头无参数集
+  （ffmpeg 报 `non-existing PPS`）。hwpipe 缓存 37B SPS/PPS，`start_rec` 时补写流头。
+- **ffmpeg `-framerate 0`**：`r->fps` 必须在 `fork()` 前赋值（子进程 fork 后立即用），
+  否则继承 0；输出名以 `.incomplete` 结尾须显式 `-f mp4`（扩展名猜格式失败）。
+- **RGA 分配+绿色自检必须先于一切 MPP**：MppFrame/allocator 初始化先于 RGA 自检会
+  破坏堆（自检读回全 0 / `free(): invalid pointer`）。顺序对齐 `hwpipe_live_probe.c`。
+- **cconfig 数值解析**：`strtol(v, 0)`（base 0）才支持 `0xff2c9615` 十六进制；
+  base 10 会静默解析成 0（曾导致"绿框自检全 0"的假故障——硬件路径其实正确）。

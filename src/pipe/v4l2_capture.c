@@ -183,9 +183,19 @@ int v4l2_cap_dqbuf(v4l2_cap_t *cap) {
     cap->have_last = 1;
     cap->latest_idx = b.index;
 
-    /* P1：帧留在 MMAP 环形缓冲内（latest_idx 指向最新），不复制不落盘。
-     * 注意：我们立即 QBUF 回收 → 环形缓冲=驱动侧队列深度；P3 在 dq 与 q 之间接入解码。
-     * frames_dropped 目前仅在 P3 引入消费侧后计数。 */
+    /* P3：DQBUF 与 QBUF 之间交给消费侧（hwpipe 解码）。
+     * 背压：busy 超限（>1）时跳过本帧（留在驱动队列 → V4L2 自然丢帧），
+     * 保证解码不追不上时不无限积压。 */
+    if (cap->frame_sink && b.length > 0) {
+        if (cap->frame_sink_busy > 1) {
+            cap->frames_dropped++;
+        } else {
+            cap->frame_sink_busy++;
+            cap->frame_sink(cap->frame_sink_user, cap->bufs[b.index].ptr, b.length);
+            cap->frame_sink_busy--;
+        }
+    }
+
     if (ioctl(cap->fd, VIDIOC_QBUF, &b) != 0) {
         fprintf(stderr, "%s: re-QBUF: %s\n", APP, strerror(errno));
         cap->errors++;

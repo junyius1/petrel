@@ -49,6 +49,14 @@ typedef struct {
 
     /* 最新帧槽（环形）：P3 从此取帧；P1 仅暴露统计 */
     int    latest_idx;
+
+    /* P3 帧钩子：DQBUF 与 QBUF 之间回调（解码侧）。NULL = 不消费。
+     * 契约：回调不得长阻塞（> 1 帧间隔）——hwpipe_feed 是阻塞解码，
+     * 主循环用 frame_sink_busy 背压（busy 超限时 DQBUF 跳过，帧留在
+     * 驱动队列，由 V4L2 侧自然丢帧）。 */
+    void (*frame_sink)(void *user, const void *data, size_t len);
+    void *frame_sink_user;
+    int   frame_sink_busy;      /* 主循环维护：正在消费中的帧数 */
 } v4l2_cap_t;
 
 /*

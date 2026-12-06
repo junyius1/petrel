@@ -28,16 +28,16 @@ capture:
   frame_queue: 8                        # DMA 缓冲队列深度
 
 pipeline:
-  # 主路径：MPP MJPEG 硬解 → RGA NV16→NV12 → RGA 画框 → MPP H.264 硬编（E1 零拷贝）
-  box_color_word: 0xff2c9615            # RGA 2-port RGBA→NV12 逐字节直通公式，真绿（Y=150,U=44,V=21）
-  box_ttl_sec: 1.0                      # 框坐标保持时长（检测抖动容忍）
-  color_selfcheck: true                 # 启动时绿色自检（失败退回 CPU 画框并告警）
+  # 主路径：MPP MJPEG 硬解 → RGA NV16→NV12 → RGA 绿框 → MPP H.264 硬编（E1 零拷贝）
+  box_color_word: 0xff2c9615            # RGA 2-port RGBA→NV12 逐字节直通公式，真绿（Y=150,U=44,V=21）。
+                                        # cconfig 按 base 0 解析：十六进制须带 0x 前缀（曾误用十进制致颜色=0）
+  box_ttl_ms: 1000                      # set_boxes 请求未带 ttl_ms 时的默认框保持时长（检测抖动容忍）
+  color_selfcheck: true                 # 启动时 RGA 绿色自检（画绿条读回断言 Y≈150/U≈44/V≈21；MISMATCH 告警）
   encode:
     codec: h264
-    bitrate_kbps: 2000                  # CBR
-    fps: 30
-    profile: baseline
-
+    bitrate_kbps: 2000                  # CBR 目标码率
+    fps: 30                             # 时间戳基准（录像 -framerate）
+    profile: high                       # High profile 100 + CABAC + trans8x8（MPP 1.4.0 实测配置）
 detector:
   model: /opt/petrel/models/yolov5n_640x480.rknn
   # 检测帧：pipe 侧 RGA 降采样 640×480 NV12，无 letterbox，坐标 (×1.6, ×1.6) 映射回 1024×768

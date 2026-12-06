@@ -1,26 +1,38 @@
-# -*- coding: utf-8 -*-
 """
 Petrel NVR V1 — UDS 协议（单一事实源，Python 侧）
 
-与 common/proto.h 同步。消息帧：
-    1 byte type | 4 BE u32 length | payload(JSON, UTF-8)
+与 common/proto.h 同步（枚举与 socket 命名由 tests/test_proto_sync.py 校验；
+payload 语义以本文件为事实源，C 侧 uds_server.c 实现需与此一致）。
+消息帧：
+    1 byte type | 4 BE u32 length | payload(JSON 或裸二进制, 见各 type)
 
 response payload 约定：{"ok": true|false, "error": str(仅失败), ...各 type 字段}
 
-各 type payload 字段（V1 定稿）：
-  SET_BOXES    请求: {"cam": str, "boxes": [{"x":int,"y":int,"w":int,"h":int,"conf":float}]}
-               坐标为 1024x768 录像分辨率像素；pipe 侧按 box_ttl_sec 持有，过期自动清除。
-               空 boxes = 立即清除全部框。
-  REQUEST_FRAME 请求: {"cam": str, "w": 640, "h": 480}
-               应答: {"ok":true, "cam":str, "w":int, "h":int, "frame": b64(NV12 紧凑), "ts": int(µs)}
-  START_REC    请求: {"cam": str, "event_id": str, "start_utc": str}
-               应答: {"ok":true, "file": str(正式路径)}
-  STOP_REC     请求: {"cam": str}
-               应答: {"ok":true, "file": str, "size": int, "duration_ms": int}
-  STATS        请求: {"cam": str}
-               应答: {"ok":true, "fps":float, "dropped":int, "reconnects":int,
-                       "enc_queue":int, "last_frame_age_ms":int}
-  PING         请求: {}   应答: {"ok":true, "uptime_s":float}
+各 type 请求/应答（P3 定稿，与 src/pipe/uds_server.c 实测对齐）：
+  PING           请求: {}
+                 应答: {"ok": true}
+  STATS          请求: {}
+                 应答: {"ok": true, cam, running, status, frames_captured,
+                        frames_dropped, reconnects, errors, fps_avg,
+                        last_frame_age_ms, watchdog_ms, reconnect_interval_ms,
+                        width, height, fps_target, devpath,
+                        frames_encoded, frames_decoded_hw,
+                        stage_ms:{decode, rga, encode}, boxes_active,
+                        pipeline}
+  SET_BOXES      请求: {"boxes": [{"x":int,"y":int,"w":int,"h":int}],
+                          "ttl_ms": int(可选, 默认 1000)}
+                 坐标为 1024x768 录像分辨率像素；pipe 侧按 ttl_ms 持有，
+                 过期自动停止绘制。空 boxes = 立即清除全部框。
+                 应答: {"ok": true, "boxes": int, "ttl_ms": int}
+  REQUEST_FRAME  请求: {"width": 640, "height": 480}（仅支持 640x480）
+                 应答: **裸 NV12 二进制**（非 JSON），640*480*3/2 = 460800 字节。
+                 内容为最近一帧**未画框**的 RGA 降采样帧（detector 干净输入）。
+                 失败（管线未就绪/尚无帧）时回 JSON {"ok": false, "error": ...}。
+  START_REC      请求: {"event": str(可选, 默认 "rec")}
+                 应答: {"ok": true, "file": str(正式 .mp4 路径)}
+  STOP_REC       请求: {}
+                 应答: {"ok": true, "file": str, "bytes": int(raw H.264 字节),
+                        "duration_ms": int}
 
 socket 路径：/run/petrel/pipe-<cam>.sock （cam ∈ {rgb, nir}）
 """
@@ -39,6 +51,9 @@ PRT_PING          = 6
 PRT_SOCKET_DIR = "/run/petrel"
 
 _HEADER = struct.Struct(">BI")  # type(1B) + length(4B BE)
+
+#: request_frame 正常应答的裸 NV12 字节数（640x480 NV12）
+REQUEST_FRAME_NV12_SIZE = 640 * 480 * 3 // 2
 
 
 def socket_path(cam):
@@ -66,6 +81,13 @@ def recv_msg(sock):
     t, ln = _HEADER.unpack(recv_exact(sock, _HEADER.size))
     data = recv_exact(sock, ln) if ln else b""
     return t, (json.loads(data.decode("utf-8")) if data else {})
+
+
+def recv_msg_raw(sock):
+    """读一帧 -> (type, payload bytes)。用于二进制应答（REQUEST_FRAME 裸 NV12）。
+    调用方自行判断 payload 是否为 JSON（失败应答仍是 JSON）。"""
+    t, ln = _HEADER.unpack(recv_exact(sock, _HEADER.size))
+    return t, (recv_exact(sock, ln) if ln else b"")
 
 
 class PipeClient(object):
@@ -99,6 +121,31 @@ class PipeClient(object):
         if not resp.get("ok"):
             raise PipeError(resp.get("error", "unknown pipe error"), resp)
         return resp
+
+    def request_frame(self, width=640, height=480, timeout=None):
+        """拉最新未画框帧。成功返回 NV12 bytes（REQUEST_FRAME_NV12_SIZE 字节），
+        失败抛 PipeError。"""
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout or self.timeout)
+        try:
+            s.connect(socket_path(self.cam))
+            s.sendall(encode(PRT_REQUEST_FRAME, {"width": width, "height": height}))
+            t, data = recv_msg_raw(s)
+            if t != PRT_REQUEST_FRAME:
+                raise ProtocolError("type mismatch: sent %d got %d"
+                                    % (PRT_REQUEST_FRAME, t))
+            if len(data) != REQUEST_FRAME_NV12_SIZE:
+                resp = json.loads(data.decode("utf-8")) if data else {}
+                raise PipeError(resp.get("error", "bad frame payload"), resp)
+            return data
+        finally:
+            s.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 class PipeError(Exception):

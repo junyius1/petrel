@@ -1,21 +1,19 @@
 /*
- * petrel-pipe — 单路硬件视频管线守护进程（P1：V4L2 采集 + UDS stats）
+ * petrel-pipe — 单路硬件视频管线守护进程（P3：全硬件管线 + UDS 业务接口）
  *
- * 目标全硬件链（已在 hwtest 实证，见 HARDWARE_COMPATIBILITY.md §14）：
- *   V4L2 MJPG 1024x768@30（by-id）
- *     -> MPP MJPEG 硬解码 (NV16, DRM fd)      [P3]
- *     -> RGA NV16->NV12 (blit, fd)            [P3]
- *     -> RGA 4 段 RGBA->NV12 画框（绿 0xFF2C9615，框带 TTL）[P3]
- *     -> MPP H.264 硬编（E1 零拷贝 import RGA fd）[P3]
- *     -> ffmpeg -c:v copy 封装 MP4             [P3]
+ * 每路一个实例（systemd），单线程 poll 模型：
+ *   V4L2 MJPG 1024x768（by-id）
+ *     -> hwpipe：MPP MJPEG 硬解 (NV16) -> RGA NV16->NV12 -> RGA 绿框
+ *                -> MPP H.264 硬编（E1 零拷贝 import RGA fd）
+ *     -> recorder：编码包 copy-mux 进 frag MP4（start_rec/stop_rec 控制）
+ *   UDS（/run/petrel/pipe-<cam>.sock）：
+ *     stats / ping / set_boxes / request_frame / start_rec / stop_rec
  *
- * P1 范围（A01/A02/A03）：
- *   - by-id 设备发现 + 能力探测（格式/分辨率/帧率白名单）
- *   - V4L2 MJPG MMAP 采集 + 帧率/丢帧/断连统计（UDS stats 暴露）
- *   - 断连重连（DQBUF 硬错误 或 无帧看门狗 → close/reopen，间隔可配）
- *   - USB 带宽检查输出
- *   - 单进程单通道（systemd 起 2 个实例，互不干扰）
- *   - 帧留内存环形缓冲，不落盘
+ * P1 采集语义（断连重连/看门狗/统计）保留；帧消费经 v4l2_cap_t.frame_sink
+ * 在 DQBUF 与 QBUF 之间交给 hwpipe（背压：busy>1 时跳过，V4L2 侧自然丢帧）。
+ *
+ * 退出语义（R6，§14.7.2）：MPP 1.4.0 静态析构会 abort；SIGTERM 收尾 =
+ * 停录像（ffmpeg 正常退出落 moof）后 _exit(0)。长驻期间不 create/destroy MPP。
  */
 #include <errno.h>
 #include <poll.h>
@@ -31,6 +29,8 @@
 
 #include "common/proto.h"
 #include "cconfig.h"
+#include "hwpipe.h"
+#include "recorder.h"
 #include "uds_server.h"
 #include "v4l2_capture.h"
 
@@ -53,29 +53,55 @@ static void log_line(const char *cam, const char *fmt, ...) {
     va_end(ap);
 }
 
+/* ---------- 帧/包回调（v4l2 钩子与 recorder 的 user 数据） ---------- */
+
+struct sink_ctx {
+    v4l2_cap_t *cap;
+    hwpipe_t   *pipe;
+    recorder_t *rec;
+    uint64_t    feed_errors;
+};
+
+/* DQBUF->QBUF 之间：喂 hwpipe（阻塞解码一帧）。
+ * 注意：data 是 V4L2 DMA 缓冲，QBUF 后立即回收；hwpipe_feed 内部 memcpy 到
+ * 自己的 slot，本回调期间数据有效（契约见 v4l2_capture.h frame_sink）。 */
+static void on_frame(void *user, const void *data, size_t len) {
+    struct sink_ctx *sc = user;
+    if (hwpipe_feed(sc->pipe, data, len) < 0)
+        sc->feed_errors++;
+}
+
+static void on_packet(const uint8_t *data, size_t len, void *user) {
+    struct sink_ctx *sc = user;
+    recorder_feed(sc->rec, data, len);
+}
+
 static void usage(const char *p) {
     fprintf(stderr,
-        "usage: %s --cam <rgb|nir> --config <path>\n"
+        "usage: %s --cam <rgb|nir> --config <path> [opts]\n"
         "  --cam     camera id (rgb|nir)\n"
         "  --config  config file (config.local.yaml)\n"
         "  --probe-only   只做能力探测+USB 带宽报告后退出（A 验收辅助）\n"
+        "  --no-pipeline  禁用硬件管线（P1 行为，排障用）\n"
         "  --help    this text\n", p);
 }
 
 int main(int argc, char **argv) {
     const char *cam = NULL, *cfg_path = NULL;
-    int probe_only = 0;
+    int probe_only = 0, no_pipeline = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--cam") == 0 && i + 1 < argc)        cam = argv[++i];
         else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) cfg_path = argv[++i];
         else if (strcmp(argv[i], "--probe-only") == 0)            probe_only = 1;
+        else if (strcmp(argv[i], "--no-pipeline") == 0)           no_pipeline = 1;
         else if (strcmp(argv[i], "--help") == 0) { usage(argv[0]); return 0; }
         else { fprintf(stderr, "%s: unknown arg '%s'\n", APP, argv[i]); usage(argv[0]); return 2; }
     }
     if (!cam || (strcmp(cam, "rgb") != 0 && strcmp(cam, "nir") != 0)) {
         fprintf(stderr, "%s: --cam must be 'rgb' or 'nir'\n", APP);
-        usage(argv[0]); return 2;
+        usage(argv[0]);
+        return 2;
     }
     snprintf(g_cam, sizeof g_cam, "%s", cam);
 
@@ -102,6 +128,12 @@ int main(int argc, char **argv) {
     if (nbuf < 2) nbuf = 2;
     if (nbuf > V4L2_MAX_BUFS) nbuf = V4L2_MAX_BUFS;
 
+    /* P3 管线参数 */
+    long   bitrate_kbps = cconfig_geti(cfg, "pipeline.encode.bitrate_kbps", 2000);
+    uint32_t enc_fps    = (uint32_t)cconfig_geti(cfg, "pipeline.encode.fps", 30);
+    long   box_color    = cconfig_geti(cfg, "pipeline.box_color_word", 0xff2c9615);
+    const char *rec_root = cconfig_get(cfg, "recording.dir", "/opt/petrel/data/recordings");
+
     v4l2_cap_t cap; memset(&cap, 0, sizeof cap);
     cap.fd = -1;
     snprintf(cap.devpath, sizeof cap.devpath, "%s", devpath);
@@ -109,8 +141,9 @@ int main(int argc, char **argv) {
     cap.nbuf = nbuf;
     cap.watchdog_ms = (int)(watchdog_s > 0 ? watchdog_s : 5) * 1000;
 
-    log_line(cam, "petrel-pipe starting cam=%s dev=%s %ux%u@%u nbuf=%d watchdog=%dms recon=%ldms",
-             cam, devpath, width, height, fps, nbuf, (int)cap.watchdog_ms, recon_ms);
+    log_line(cam, "petrel-pipe starting cam=%s dev=%s %ux%u@%u nbuf=%d watchdog=%dms recon=%ldms pipeline=%s",
+             cam, devpath, width, height, fps, nbuf, (int)cap.watchdog_ms, recon_ms,
+             no_pipeline ? "OFF" : "ON");
 
     /* --- 能力探测 + USB 带宽（启动时 + probe-only） --- */
     char detail[256] = {0}, bw[1024] = {0};
@@ -120,13 +153,37 @@ int main(int argc, char **argv) {
     if (bw[0]) log_line(cam, "usb_bw:\n%s", bw);
     if (probe_only) { int rc = (prc == 0 ? 0 : 1); cconfig_free(cfg); return rc; }
 
-    if (prc != 0) {
-        log_line(cam, "probe failed at startup (device may be unplugged); will keep retrying open");
-    }
-
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
+
+    /* --- hwpipe（全硬件管线）+ recorder --- */
+    hwpipe_t *pipe = NULL;
+    recorder_t rec; recorder_reset(&rec);
+    struct sink_ctx sc = { &cap, NULL, &rec, 0 };
+    if (!no_pipeline) {
+        uint64_t yuv = 0;
+        pipe = hwpipe_init((int)width, (int)height, (uint32_t)box_color,
+                           (int)bitrate_kbps, (int)enc_fps, &yuv);
+        if (pipe) {
+            hwpipe_set_packet_cb(pipe, on_packet, &sc);
+            sc.pipe = pipe;
+            cap.frame_sink = on_frame;
+            cap.frame_sink_user = &sc;
+            uint8_t y = (uint8_t)(yuv >> 16), u = (uint8_t)(yuv >> 8), v = (uint8_t)yuv;
+            log_line(cam, "hwpipe ready %ux%u green-selfchk Y=%u U=%u V=%u %s",
+                     width, height, y, u, v,
+                     ((y >= 138 && y <= 162) && (u >= 28 && u <= 60) && (v >= 5 && v <= 37))
+                     ? "OK" : "MISMATCH(告警, 退回风险见 D5)");
+        } else {
+            no_pipeline = 1;
+            log_line(cam, "hwpipe init FAILED -> running pipeline OFF (P1 mode)");
+        }
+        char cleandetail[512] = {0};
+        int nc = recorder_cleanup_incomplete(rec_root, cam, cleandetail, sizeof cleandetail);
+        log_line(cam, "incomplete cleanup: %s",
+                 nc ? cleandetail : "(none)");
+    }
 
     /* --- UDS --- */
     char sockpath[160];
@@ -176,7 +233,7 @@ int main(int argc, char **argv) {
             }
             int pr = poll(&ufd, (nfds_t)nf, 1000);
             if (pr > 0 && (ufd.revents & POLLIN)) {
-                if (uds_server_handle(uds, &cap, cam, recon_ms, cfg) < 0)
+                if (uds_server_handle(uds, &cap, cam, recon_ms, cfg, pipe, &rec) < 0)
                     log_line(cam, "uds: protocol error, client dropped");
             }
             continue;
@@ -204,7 +261,7 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        /* 视频 fd 可读 → 尽量清空 DQBUF（一次 burst） */
+        /* 视频 fd 可读 → 尽量清空 DQBUF（一次 burst；frame_sink 在 dq/q 之间消费） */
         if (pfds[0].revents & POLLIN) {
             int n = 0;
             while (n < 64) {
@@ -229,17 +286,27 @@ int main(int argc, char **argv) {
 
         /* UDS 请求 */
         if (uds && (pfds[1].revents & POLLIN)) {
-            if (uds_server_handle(uds, &cap, cam, recon_ms, cfg) < 0) {
+            if (uds_server_handle(uds, &cap, cam, recon_ms, cfg, pipe, &rec) < 0) {
                 log_line(cam, "uds: protocol error, client dropped");
             }
         }
     }
 
-    log_line(cam, "shutting down: frames=%llu dropped=%llu reconnects=%llu errors=%llu",
-             (unsigned long long)cap.frames_captured, (unsigned long long)cap.frames_dropped,
-             (unsigned long long)cap.reconnects, (unsigned long long)cap.errors);
-    v4l2_cap_close(&cap);
-    if (uds) uds_server_stop(uds);
-    cconfig_free(cfg);
-    return 0;
+    /* --- 收尾：先停录像（ffmpeg 正常退出，frag moof 落盘 + rename），
+     * 再 _exit(0)（跳过 MPP/RGA 静态析构——R6 abort 规避） --- */
+    if (rec.active) {
+        char final[400] = {0};
+        recorder_stop(&rec, final, sizeof final);
+        log_line(cam, "recording stopped: %s (%llu bytes)", final,
+                 (unsigned long long)rec.bytes_raw);
+    }
+    log_line(cam, "shutting down: frames=%llu dropped=%llu reconnects=%llu errors=%llu feed_errors=%llu encoded=%llu",
+             (unsigned long long)cap.frames_captured,
+             (unsigned long long)cap.frames_dropped,
+             (unsigned long long)cap.reconnects,
+             (unsigned long long)cap.errors,
+             (unsigned long long)sc.feed_errors,
+             pipe ? (unsigned long long)hwpipe_frames_encoded(pipe) : 0ULL);
+    fflush(stderr);
+    _exit(0);
 }
