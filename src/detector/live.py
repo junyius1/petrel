@@ -421,6 +421,11 @@ def run_live(cam, cfg_path, stop_evt, log):
         log("shutdown: stopping active recording")
         do_actions(client, [("stop_rec", "shutdown")], log)
         sm.state = ST_IDLE      # 关停即终结事件，退出日志状态一致
+    if notifier is not None:
+        try:
+            notifier.flush(2.0)   # 给在途 ntfy 告警最多 2s 排空（超时可丢）
+        except Exception:
+            pass
     det.release()
     log("detector live stopped (state=%s)" % sm.state)
     return 0
@@ -452,14 +457,17 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
     import proto
     from proto import PipeClient
 
-    dsec, esec = load_sections(cfg_path, "detector", "event")
+    dsec, esec, nsec = load_sections(cfg_path, "detector", "event", "ntfy")
     model = dsec.get("model")
     if not model or not os.path.exists(model):
         log("FATAL: model missing: %s" % model)
         return 2
     conf = conf_for_cam(dsec, cam)
+    bspec = box_filter_spec(dsec, cam)
     no_person_s = float(esec.get("no_person_timeout_sec", 15))
     min_event_s = float(esec.get("min_event_sec", 3))
+    notifier = build_notifier(nsec, log)
+    t_ev_start = None
 
     det = Detector(model, rpath=(dsec.get("npu") or {}).get("rpath", "/usr/lib"),
                    conf_thres=conf,
@@ -470,8 +478,8 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
     client = PipeClient(cam, timeout=5.0)
 
     log("replay starting cam=%s npz=%d files step=%.1fs/vframe "
-        "no_person_timeout=%.0fs(min_event=%.0fs)"
-        % (cam, len(npz_paths), step_s, no_person_s, min_event_s))
+        "no_person_timeout=%.0fs(min_event=%.0fs) filter=%s"
+        % (cam, len(npz_paths), step_s, no_person_s, min_event_s, bspec))
 
     total = 0
     n_person = 0
@@ -482,18 +490,25 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
             t0 = time.time()
             boxes, run_us = det.infer(img)
             vboxes = det.to_video(boxes, DET_W, DET_H)
-            req = clamp_boxes(vboxes, DET_W, DET_H)
+            req = clamp_boxes(vboxes, DET_W, DET_H,
+                              min_area=bspec["min_area"],
+                              min_wh=bspec["min_wh"],
+                              max_wh=bspec["max_wh"],
+                              zones=bspec["zones"])
             client.call(proto.PRT_SET_BOXES, {"boxes": req, "ttl_ms": BOX_TTL_MS})
             actions = sm.on_detection(len(req) > 0)
             if actions:
+                if any(a == "start_rec" for a, _ in actions):
+                    t_ev_start = time.time()
                 do_actions(client, actions, log)
-            if boxes:
+                for a, arg in actions:
+                    notify_event(notifier, a, arg, cam, vboxes, t_ev_start, log)
+            if req:
                 n_person += 1
-                top = vboxes[0]
-                log("vframe %-3d person n=%d top=(%d,%d %dx%d %.2f) "
+                top = req[0]
+                log("vframe %-3d person n=%d top=(%d,%d %dx%d) "
                     "realt=%.0fms vclock=%.1fs"
-                    % (i, len(vboxes), int(top[0]), int(top[1]),
-                       int(top[2]), int(top[3]), top[4],
+                    % (i, len(req), top["x"], top["y"], top["w"], top["h"],
                        (time.time() - t0) * 1000.0, clk.t))
             total += 1
             clk.advance()

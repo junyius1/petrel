@@ -110,6 +110,8 @@ ctrl:
   storage_used_pct: 90
   verify_readback: true                 # SHA-256 远端回读校验（铁律：校验通过前不删本地）
   local_retention: delete               # delete=SYNCED 后删本地 | keep=保留
+  file_age_guard_sec: 10                # 只同步 mtime 超过此秒数的文件（避开 pipe
+                                        # 录制收尾的极短竞态窗口；P6 A14 实测后加）
 
 ntfy:
   enabled: true
@@ -118,7 +120,10 @@ ntfy:
   # token 放 credentials.local 文件（ntfy.token），不入 git
   dedup_window_sec: 60                  # 同 cam 同类告警去重窗口（事件级）
   min_interval_sec: 30                  # 同 topic 最短告警间隔（限频）
-  max_retries: 3                        # 单次发送有限重试（0.5s/1.0s 退避）
+  max_retries: 3                        # 单次发送有限重试（0.5s/1.0s 退避，worker 线程内）
+  # 发送为**异步**：send() 入队即返回（dedup/限频预检微秒级），HTTP+重试在守护
+  # worker 线程执行；ntfy 宕机不阻塞 detector/ctrl 主循环（P6 A14 实测：同步版
+  # 不可达时阻塞 10-27s）。队列有界(32)，满则丢弃告警（告警可丢，主路径不可卡）。
   # 告警类型：event_start / event_end（detector 发）、
   # nas_offline / nas_recovered / low_storage / sync_backlog（ctrl 发）。
   # ntfy 不可用只记日志，绝不影响采集/检测/录像（PRD §10）。

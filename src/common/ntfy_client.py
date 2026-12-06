@@ -13,16 +13,30 @@ ntfy 协议（https://docs.ntfy.sh/publish/）：
   访问令牌用 Authorization: Bearer <token>。
 """
 from __future__ import print_function
-import json
+import queue
 import socket
+import threading
 import time
 import urllib.request
 import urllib.error
 
 DEFAULT_TIMEOUT = 5.0
+MAX_QUEUE = 32
+
+
+class _Job(object):
+    __slots__ = ("title", "message", "priority", "tags", "ts")
+
+    def __init__(self, title, message, priority, tags, ts):
+        self.title, self.message = title, message
+        self.priority, self.tags, self.ts = priority, tags, ts
 
 
 class NtfyNotifier(object):
+    """异步发送：send() 只做 dedup/限频预检（微秒级）+ 入队后立即返回，
+    HTTP POST 与有限重试在守护 worker 线程内执行——ntfy 宕机时**不阻塞
+    调用方**（P6 A14 实测：同步版在不可达端点阻塞检测主循环 10-27s）。
+    队列有界，满则丢弃并计数（告警可丢，主路径不可卡）。"""
     def __init__(self, url, topic, token=None, timeout=DEFAULT_TIMEOUT,
                  max_retries=2, retry_base=0.5, enabled=True, log=None):
         self.url = (url or "").rstrip("/")
@@ -38,6 +52,10 @@ class NtfyNotifier(object):
         self.sent_count = 0
         self.fail_count = 0
         self.dedup_skip_count = 0
+        self.dropped_count = 0      # 队列满丢弃
+        self._queue = queue.Queue(maxsize=MAX_QUEUE)
+        self._worker = None
+        self._wlock = threading.Lock()
 
     def _do_post(self, title, message, priority, tags):
         """单次 POST。返回 (ok, reason)。"""
@@ -66,8 +84,11 @@ class NtfyNotifier(object):
     def send(self, title, message, priority="default", tags=None,
              dedup_key=None, dedup_window=60.0, min_interval=30.0,
              now=None):
-        """发送告警。返回 (sent, reason)。永不抛异常、不无限阻塞。
-        dedup_key 非 None 时在 dedup_window 内重复发送被跳过（去重）。"""
+        """入队发送。返回 (queued, reason)。永不抛异常、**不阻塞**（HTTP 与有限
+        重试在守护 worker 线程内；ntfy 宕机不卡调用方——P6 A14 实测同步版会
+        阻塞检测主循环 10-27s）。dedup_key 非 None 时 dedup_window 内重复被
+        跳过（去重）。队列有界（MAX_QUEUE），满则丢弃并计数（告警可丢，
+        主路径不可卡）。"""
         if not self.enabled or not self.url:
             return False, "disabled"
         now = now if now is not None else time.time()
@@ -79,24 +100,61 @@ class NtfyNotifier(object):
         if now - self._last_global < min_interval:
             self.dedup_skip_count += 1
             return False, "rate-limited (%.0fs < %.0fs)" % (now - self._last_global, min_interval)
-        # 有限重试（0.5s / 1.0s 退避；总阻塞 <= timeout*(1+retries)+退避）
-        ok, reason = False, "no-attempt"
-        for attempt in range(self.max_retries + 1):
-            if attempt:
-                time.sleep(self.retry_base * attempt)
-            ok, reason = self._do_post(title, message, priority, tags)
+        # 入队即标记 dedup/限频窗口（而非投递成功后）：窗口内重复告警
+        # 不再入队，避免 ntfy 宕机时 worker 队列被同一告警灌满。
+        if dedup_key is not None:
+            self._last_by_key[dedup_key] = now
+        self._last_global = now
+        job = _Job(title, message, priority, tags, now)
+        try:
+            self._queue.put_nowait(job)
+        except queue.Full:
+            self.dropped_count += 1
+            self.log("ntfy queue FULL, dropped title=%r" % (title,))
+            return False, "queue-full"
+        self._ensure_worker()
+        return True, "queued"
+
+    def _ensure_worker(self):
+        with self._wlock:
+            if self._worker is None or not self._worker.is_alive():
+                t = threading.Thread(target=self._worker_loop)
+                t.daemon = True          # 不阻塞进程退出；未发完的告警可丢
+                t.name = "ntfy-worker"
+                self._worker = t
+                t.start()
+
+    def _worker_loop(self):
+        while True:
+            job = self._queue.get()
+            if job is None:
+                return
+            # 有限重试（0.5s / 1.0s 退避；阻塞只发生在 worker 线程）
+            ok, reason = False, "no-attempt"
+            for attempt in range(self.max_retries + 1):
+                if attempt:
+                    time.sleep(self.retry_base * attempt)
+                ok, reason = self._do_post(job.title, job.message,
+                                           job.priority, job.tags)
+                if ok:
+                    break
             if ok:
-                break
-        if ok:
-            self.sent_count += 1
-            self._last_global = time.time()
-            if dedup_key is not None:
-                self._last_by_key[dedup_key] = self._last_global
-            self.log("ntfy SENT title=%r prio=%s" % (title, priority))
-        else:
-            self.fail_count += 1
-            self.log("ntfy FAIL (not retrying further) title=%r: %s" % (title, reason))
-        return ok, reason
+                self.sent_count += 1
+                self._last_global = time.time()
+                self.log("ntfy SENT title=%r prio=%s" % (job.title, job.priority))
+            else:
+                self.fail_count += 1
+                self.log("ntfy FAIL (not retrying further) title=%r: %s"
+                         % (job.title, reason))
+
+    def flush(self, timeout=10.0):
+        """阻塞至队列排空或超时（测试/关停收尾用）。"""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if self._queue.empty():
+                return True
+            time.sleep(0.05)
+        return False
 
     # ---- 便捷构造（语义固定，调用方少传参）----
     def event_start(self, cam, n_persons, top_conf, event_id):

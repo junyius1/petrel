@@ -62,7 +62,8 @@ DEFAULTS = {
              "storage_warn_gb": 1.0,   # 剩余低于此值告警
              "storage_used_pct": 90,   # 或 使用率高于此值告警
              "verify_readback": True,  # SHA 回读验证（默认开；可关=只验 size）
-             "local_retention": "delete"},   # delete | keep
+             "local_retention": "delete",   # delete | keep
+            "file_age_guard_sec": 10},  # 只同步 mtime 超过此秒数的文件（避开 pipe finalize 竞态）
     "ntfy": {"enabled": False, "url": "", "topic": "",
              "dedup_window_sec": 300, "min_interval_sec": 30,
              "max_retries": 2},
@@ -228,12 +229,23 @@ class SyncService(object):
         added = 0
         if not os.path.isdir(self.rec_dir):
             return added
+        age_guard = self.ctrl.get("file_age_guard_sec", 10)
+        now = time.time()
         for pat in ("*.mp4",):
             for f in glob.glob(os.path.join(self.rec_dir, "*", "*", pat)):
                 base = os.path.basename(f)
                 if base.endswith(".incomplete") or base.endswith(".pid"):
                     continue
                 if os.path.getsize(f) == 0:
+                    continue
+                # 文件年龄保护（P6 A14 实测竞态）：pipe 的 rename .incomplete
+                # -> .mp4 是同步的，但录制收尾/moov 落盘可能滞后极短窗口；
+                # 太新的文件下轮再扫（poll_sec=5，两三个 poll 周期后必扫到）。
+                try:
+                    age = now - os.path.getmtime(f)
+                except OSError:
+                    continue
+                if age < age_guard:
                     continue
                 if self.q.get_by_local(f):
                     continue
