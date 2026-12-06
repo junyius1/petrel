@@ -55,7 +55,10 @@ detector:
   input_height: 480
   target_classes: [person]              # V1 仅 person
   conf_threshold: 0.5
-  conf_threshold_nir: 0.45              # NIR 场景可单独调（P2 实测后定）
+  conf_threshold_nir: 0.45              # NIR 场景可单独调（P2 实测后定）。
+                                        # P4 实测：0.45 下空房间右缘灯/三脚架持续误检
+                                        # ~45x174 薄框 → 事件抖动。建议上调 0.5+ 或加最小
+                                        # 框面积/时间维一致性过滤（见 docs/P4_ACCEPTANCE.md §4.1）
   poll_interval_ms: 250                 # 检测器拉帧间隔（2–5 fps 自节流）
   npu:
     transfer_proxy_socket: /dev/socket/ntb   # npu_transfer_proxy（firefly 驱动包提供）

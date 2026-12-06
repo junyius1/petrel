@@ -1,0 +1,21 @@
+[Unit]
+Description=Petrel NVR — live person detector + event recorder (RGB, RKNN/NPU)
+Documentation=file:/opt/petrel/docs/ARCHITECTURE.md
+Wants=npu-S11.service petrel-pipe-rgb.service
+After=network.target local-fs.target npu-S11.service petrel-pipe-rgb.service
+# 每相机一个自治进程（P4）：request_frame -> RKNN -> set_boxes -> 人物事件
+# 状态机（IDLE/RECORDING/WAITING_FOR_CLEAR/FINALIZING）-> start/stop_rec。
+# 两路完全独立：RGB 检测/事件/录像不依赖 NIR。
+# 依赖对应 pipe 提供 /run/petrel/pipe-rgb.sock（UDS）。
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/petrel/src/detector/live.py --cam rgb --config /opt/petrel/config/config.local.yaml
+Restart=always
+RestartSec=3
+Environment=LD_LIBRARY_PATH=/usr/lib
+# 检测/事件崩溃不影响另一路与采集（各自独立进程）；
+# 残留 .incomplete 由 pipe 启动清理兜底，detector 重启后状态机从 IDLE 重建。
+
+[Install]
+WantedBy=multi-user.target

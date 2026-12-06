@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+petrel-detector live — P4：活帧检测 + 人员事件状态机 + 自动录像
+
+每相机一个常驻进程（与 petrel-pipe 对称，事件两路独立，PRD §4.1）：
+    python3 live.py --cam rgb --config <cfg>
+    python3 live.py --cam nir --config <cfg>
+
+轮询循环（检测周期自节流 2–5 fps，无需外部定时器）：
+    request_frame（干净 NV12 640x480，未画框）
+      -> NV12 -> RGB（numpy 向量化，BT.601 limited，检测用途色度近似）
+      -> RKNN 推理（~13ms NPU）+ YOLOv5n person 解码（decode_yolo）
+      -> 坐标映射到视频分辨率（640x480 目标下恒等）+ clamp 到帧内
+      -> set_boxes（ttl_ms=2000：检测断流时框 2s 内自动消失）
+    事件状态机（PRD §4.2）：
+        IDLE  --有人-->  RECORDING（start_rec, event_id=person_<UTC>_<seq>）
+        RECORDING --有人-->  刷新 last_seen
+        RECORDING --无人-->  WAITING_FOR_CLEAR（继续录像，开始无人倒计时）
+        WAITING_FOR_CLEAR --有人-->  RECORDING（重置，抖动容忍：1.5s 内
+            再现即由 no_person_timeout 的 last_seen 重置机制天然吸收）
+        WAITING_FOR_CLEAR --无人持续 >= no_person_timeout_sec-->
+            stop_rec -> IDLE；事件时长 < min_event_sec 时删除录像文件
+            （防抖触发，PRD event.min_event_sec）
+
+验证模式（场景无人时打通全链路）：
+    --replay <npz>...  帧源换静态帧（RGB NHWC），其余全走真实 UDS
+        （set_boxes/start_rec/stop_rec 都打到活着的 petrel-pipe），
+        状态机用虚拟时钟：每帧推进 --replay-step-sec（默认 1.0s），
+        15s 无人超时在几秒真实时间内走完。
+    --selftest   NV12<->RGB 往返误差 + 状态机脚本断言 + clamp 边界，
+        不需要设备/NPU/pipe，主机可跑（python3 + numpy）。
+
+设备依赖：numpy + ctypes + PyYAML（设备自带）。Python 3.6 兼容
+（无 f-string、无 capture_output、无 walrus）。
+"""
+from __future__ import print_function
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+COMMON = os.path.abspath(os.path.join(HERE, "..", "..", "common"))
+sys.path.insert(0, HERE)       # rknn_bind / decode_yolo / main
+sys.path.insert(0, COMMON)     # proto
+
+DET_W = 640
+DET_H = 480
+BOX_TTL_MS = 2000              # 检测断流容忍：框 2s 内自动清除
+
+
+# ----------------------------------------------------------------------------
+# 日志
+# ----------------------------------------------------------------------------
+def make_log(cam):
+    def log(msg):
+        line = "[%s] %s %s" % (cam, time.strftime("%Y-%m-%dT%H:%M:%S"), msg)
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+    return log
+
+
+# ----------------------------------------------------------------------------
+# NV12 -> RGB
+# ----------------------------------------------------------------------------
+def nv12_to_rgb(nv12, w, h):
+    """NV12（Y: h*w + 交错 UV: h/2 行 × w 字节）-> (h, w, 3) uint8 RGB。
+    BT.601 limited range 整数近似（与 ffmpeg nv12->rgb24 同系数 298/516/208/409，
+    误差 <2/255，检测用途足够）。numpy 全向量化，无逐像素 Python 循环。"""
+    import numpy as np
+    y = np.frombuffer(nv12, dtype=np.uint8, count=h * w).reshape(h, w).astype(np.int16)
+    # UV 平面：h/2 行 × w 字节（每行 w/2 个 U + w/2 个 V 交错）-> (h/2, w/2, 2)
+    uv = np.frombuffer(nv12, dtype=np.uint8, offset=h * w,
+                       count=(h // 2) * w).reshape(h // 2, w // 2, 2)
+    # UV 最近邻 2x 上采样（先 y 后 x）。
+    # 注意：必须 int32——numpy 1.13（设备）int16 数组 × 标量保持 int16，
+    # 409*vc 中间值 ~45808 溢出回绕（曾致解码全 0 假象）。
+    u = np.repeat(np.repeat(uv[:, :, 0].astype(np.int32), 2, axis=0), 2, axis=1)
+    v = np.repeat(np.repeat(uv[:, :, 1].astype(np.int32), 2, axis=0), 2, axis=1)
+    yc = y.astype(np.int32) - 16
+    uc = u - 128
+    vc = v - 128
+    r = (298 * yc + 409 * vc + 128) >> 8
+    g = (298 * yc - 100 * uc - 208 * vc + 128) >> 8
+    b = (298 * yc + 516 * uc + 128) >> 8
+    return np.stack([r, g, b], axis=-1).clip(0, 255).astype(np.uint8)
+
+
+def rgb_to_nv12(rgb, w, h):
+    """RGB -> NV12（selftest 往返验证用）。BT.601 limited range，
+    系数与 nv12_to_rgb 的 298/409/208/516 解码对精确互逆。"""
+    import numpy as np
+    # int32：numpy 1.13 下 int16 数组 × 标量保持 int16，129*255 溢出（同 nv12_to_rgb）
+    rgb = rgb.astype(np.int32)
+    # limited range：Y 16..235，U/V 16..240（中心 128）
+    y = (((66 * rgb[:, :, 0]) + (129 * rgb[:, :, 1]) + (25 * rgb[:, :, 2]) + 128) >> 8) + 16
+    u = (((-38 * rgb[:, :, 0]) - (74 * rgb[:, :, 1]) + (112 * rgb[:, :, 2]) + 128) >> 8) + 128
+    v = (((112 * rgb[:, :, 0]) - (94 * rgb[:, :, 1]) - (18 * rgb[:, :, 2]) + 128) >> 8) + 128
+    out = np.empty(h * w + (h // 2) * (w // 2) * 2, dtype=np.uint8)
+    out[:h * w] = y.clip(0, 255).ravel()
+    uv = np.empty((h // 2, w // 2, 2), dtype=np.uint8)
+    uv[:, :, 0] = u[::2, ::2].clip(0, 255)
+    uv[:, :, 1] = v[::2, ::2].clip(0, 255)
+    out[h * w:] = uv.ravel()
+    return out
+
+
+# ----------------------------------------------------------------------------
+# 事件状态机（PRD §4.2）
+# ----------------------------------------------------------------------------
+ST_IDLE = "IDLE"
+ST_RECORDING = "RECORDING"
+ST_WAITING = "WAITING_FOR_CLEAR"
+ST_FINALIZING = "FINALIZING"   # 概念态：stop_rec 同步返回后直接回 IDLE
+
+
+class PersonEventState(object):
+    """纯逻辑状态机：不碰 I/O。now_fn 注入时钟（live=realtime，replay=虚拟）。
+    on_detection(has_person) 每帧一次，返回动作列表：
+        [("start_rec", event_id)] / [("stop_rec", reason)] / []
+    reason ∈ {"clear", "too_short"}（too_short 由调用方删除录像文件）。"""
+
+    def __init__(self, no_person_timeout_s, min_event_s, now_fn, log, cam):
+        self.timeout = float(no_person_timeout_s)
+        self.min_event = float(min_event_s)
+        self.now = now_fn
+        self.log = log
+        self.cam = cam
+        self.state = ST_IDLE
+        self.last_seen = None
+        self.rec_start = None
+        self.seq = 0
+
+    def _event_id(self, now):
+        self.seq += 1
+        return "person_%s_%d" % (time.strftime("%Y%m%dT%H%M%SZ",
+                                               time.gmtime(now)), self.seq)
+
+    def on_detection(self, has_person):
+        now = self.now()
+        actions = []
+        if has_person:
+            if self.state == ST_IDLE:
+                self.state = ST_RECORDING
+                self.rec_start = now
+                self.last_seen = now
+                eid = self._event_id(now)
+                self.log("EVENT START %s (no_person_timeout=%.0fs)" % (eid, self.timeout))
+                actions.append(("start_rec", eid))
+            else:
+                if self.state == ST_WAITING:
+                    self.log("EVENT RESUME (person re-appeared, timer reset)")
+                self.state = ST_RECORDING
+                self.last_seen = now
+        else:
+            if self.state == ST_RECORDING:
+                self.state = ST_WAITING
+                self.log("no person -> WAITING_FOR_CLEAR (keep recording %.0fs)"
+                         % self.timeout)
+            elif self.state == ST_WAITING:
+                idle = now - self.last_seen
+                if idle >= self.timeout:
+                    dur = now - self.rec_start
+                    reason = "clear" if dur >= self.min_event else "too_short"
+                    self.log("EVENT END reason=%s (idle=%.1fs, dur=%.1fs)"
+                             % (reason, idle, dur))
+                    actions.append(("stop_rec", reason))
+                    self.state = ST_IDLE
+                    self.last_seen = None
+                    self.rec_start = None
+        return actions
+
+
+# ----------------------------------------------------------------------------
+# 坐标：检测分辨率 -> 视频分辨率 + clamp
+# ----------------------------------------------------------------------------
+def clamp_boxes(vboxes, w, h, min_size=2):
+    """vboxes: [(x,y,ww,hh,score)]（视频分辨率浮点）-> set_boxes 请求体。
+    截断到 [0,w)x[0,h)，小于 min_size 的退化框丢弃。"""
+    out = []
+    for x, y, ww, hh, _sc in vboxes:
+        x1 = max(0, int(round(x)))
+        y1 = max(0, int(round(y)))
+        x2 = min(w, int(round(x + ww)))
+        y2 = min(h, int(round(y + hh)))
+        if x2 - x1 >= min_size and y2 - y1 >= min_size:
+            out.append({"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1})
+    return out
+
+
+# ----------------------------------------------------------------------------
+# 配置
+# ----------------------------------------------------------------------------
+def load_sections(path, *names):
+    """按 names 顺序返回各配置段（dict，缺段为 {}）。
+    返回元组以支持 `dsec, esec = load_sections(...)` 解包。"""
+    if not path or not os.path.exists(path):
+        return tuple({} for _ in names)
+    import yaml
+    with open(path) as f:
+        cfg = yaml.safe_load(f) or {}
+    return tuple((cfg.get(n) or {}) for n in names)
+
+
+def conf_for_cam(dsec, cam):
+    if cam == "nir":
+        return float(dsec.get("conf_threshold_nir",
+                              dsec.get("conf_threshold", 0.5)))
+    return float(dsec.get("conf_threshold", 0.5))
+
+
+# ----------------------------------------------------------------------------
+# 动作执行（真实 UDS）
+# ----------------------------------------------------------------------------
+def do_actions(client, actions, log):
+    """执行状态机动作。start_rec/stop_rec 失败不致命：记日志，状态机已推进
+    （pipe 恢复后下一事件正常；残留 .incomplete 由 pipe 启动清理兜底）。"""
+    import proto
+    for act, arg in actions:
+        try:
+            if act == "start_rec":
+                r = client.call(proto.PRT_START_REC, {"event": arg})
+                log("recording START file=%s" % r.get("file", "?"))
+            elif act == "stop_rec":
+                r = client.call(proto.PRT_STOP_REC, {})
+                f = r.get("file", "?")
+                log("recording STOP file=%s bytes=%s dur=%sms"
+                    % (f, r.get("bytes", "?"), r.get("duration_ms", "?")))
+                if arg == "too_short" and f and f != "?" and os.path.exists(f):
+                    os.unlink(f)
+                    log("event too short (< min_event_sec) -> deleted %s" % f)
+        except Exception as e:
+            log("ACTION %s(%s) FAILED: %r (continue; pipe 重启会清理残留)"
+                % (act, arg, e))
+
+
+# ----------------------------------------------------------------------------
+# live 主循环
+# ----------------------------------------------------------------------------
+def run_live(cam, cfg_path, stop_evt, log):
+    from main import Detector
+    import proto
+    from proto import PipeClient, PipeError
+
+    dsec, esec = load_sections(cfg_path, "detector", "event")
+    model = dsec.get("model")
+    if not model or not os.path.exists(model):
+        log("FATAL: model missing: %s" % model)
+        return 2
+    interval_ms = int(dsec.get("poll_interval_ms", 250))
+    conf = conf_for_cam(dsec, cam)
+    no_person_s = float(esec.get("no_person_timeout_sec", 15))
+    min_event_s = float(esec.get("min_event_sec", 3))
+
+    log("detector live starting cam=%s model=%s conf=%.2f "
+        "interval=%dms no_person_timeout=%.0fs min_event=%.0fs"
+        % (cam, model, conf, interval_ms, no_person_s, min_event_s))
+
+    rpath = (dsec.get("npu") or {}).get("rpath") or "/usr/lib"
+    det = Detector(model, rpath=rpath, conf_thres=conf,
+                   iou_thres=float(dsec.get("iou_threshold", 0.45)),
+                   max_det=int(dsec.get("max_det", 30)))
+    sm = PersonEventState(no_person_s, min_event_s, time.time, log, cam)
+    client = PipeClient(cam, timeout=5.0)
+
+    n_det = 0
+    t_last_report = time.time()
+    while not stop_evt.is_set():
+        t0 = time.time()
+        try:
+            nv12 = client.request_frame(DET_W, DET_H)
+            img = nv12_to_rgb(nv12, DET_W, DET_H)
+            boxes, run_us = det.infer(img)
+            vboxes = det.to_video(boxes, DET_W, DET_H)
+            req = clamp_boxes(vboxes, DET_W, DET_H)
+            client.call(proto.PRT_SET_BOXES, {"boxes": req, "ttl_ms": BOX_TTL_MS})
+            actions = sm.on_detection(len(req) > 0)
+            if actions:
+                do_actions(client, actions, log)
+            if boxes:
+                n_det += 1
+                top = vboxes[0]
+                log("person n=%d top=(%d,%d %dx%d %.2f) npu=%.0fms"
+                    % (len(vboxes), int(top[0]), int(top[1]),
+                       int(top[2]), int(top[3]), top[4], run_us / 1000.0))
+        except PipeError as e:
+            log("pipe unavailable: %s (retry; 状态机不动作)" % e)
+        except Exception as e:
+            log("cycle error: %r (retry)" % e)
+        # 自节流：检测周期本身 ~250-400ms；快于 interval 时补睡
+        elapsed_ms = (time.time() - t0) * 1000.0
+        if elapsed_ms < interval_ms and not stop_evt.is_set():
+            time.sleep((interval_ms - elapsed_ms) / 1000.0)
+        # 周期报表（60s）
+        if time.time() - t_last_report > 60:
+            st = None
+            try:
+                st = client.call(proto.PRT_STATS, {})
+            except Exception:
+                pass
+            log("cycle60s: state=%s person_frames=%d pipe_fps=%s"
+                % (sm.state, n_det, st.get("fps_avg", "?") if st else "?"))
+            n_det = 0
+            t_last_report = time.time()
+
+    # graceful：仍在录像则停（强制收尾；事件按 shutdown 记录，保留文件）
+    if sm.state in (ST_RECORDING, ST_WAITING):
+        log("shutdown: stopping active recording")
+        do_actions(client, [("stop_rec", "shutdown")], log)
+        sm.state = ST_IDLE      # 关停即终结事件，退出日志状态一致
+    det.release()
+    log("detector live stopped (state=%s)" % sm.state)
+    return 0
+
+
+# ----------------------------------------------------------------------------
+# replay：静态帧源 + 虚拟时钟（验证全链路）
+# ----------------------------------------------------------------------------
+class VirtualClock(object):
+    def __init__(self, step_s):
+        self.t = time.time()
+        self.step = float(step_s)
+
+    def __call__(self):
+        return self.t
+
+    def advance(self):
+        self.t += self.step
+
+
+def load_npz_frames(path):
+    import numpy as np
+    z = np.load(path)
+    return z["frames"]
+
+
+def run_replay(cam, cfg_path, npz_paths, step_s, log):
+    from main import Detector
+    import proto
+    from proto import PipeClient
+
+    dsec, esec = load_sections(cfg_path, "detector", "event")
+    model = dsec.get("model")
+    if not model or not os.path.exists(model):
+        log("FATAL: model missing: %s" % model)
+        return 2
+    conf = conf_for_cam(dsec, cam)
+    no_person_s = float(esec.get("no_person_timeout_sec", 15))
+    min_event_s = float(esec.get("min_event_sec", 3))
+
+    det = Detector(model, rpath=(dsec.get("npu") or {}).get("rpath", "/usr/lib"),
+                   conf_thres=conf,
+                   iou_thres=float(dsec.get("iou_threshold", 0.45)),
+                   max_det=int(dsec.get("max_det", 30)))
+    clk = VirtualClock(step_s)
+    sm = PersonEventState(no_person_s, min_event_s, clk, log, cam)
+    client = PipeClient(cam, timeout=5.0)
+
+    log("replay starting cam=%s npz=%d files step=%.1fs/vframe "
+        "no_person_timeout=%.0fs(min_event=%.0fs)"
+        % (cam, len(npz_paths), step_s, no_person_s, min_event_s))
+
+    total = 0
+    n_person = 0
+    for path in npz_paths:
+        frames = load_npz_frames(path)
+        log("replay file=%s frames=%d" % (os.path.basename(path), len(frames)))
+        for i, img in enumerate(frames):
+            t0 = time.time()
+            boxes, run_us = det.infer(img)
+            vboxes = det.to_video(boxes, DET_W, DET_H)
+            req = clamp_boxes(vboxes, DET_W, DET_H)
+            client.call(proto.PRT_SET_BOXES, {"boxes": req, "ttl_ms": BOX_TTL_MS})
+            actions = sm.on_detection(len(req) > 0)
+            if actions:
+                do_actions(client, actions, log)
+            if boxes:
+                n_person += 1
+                top = vboxes[0]
+                log("vframe %-3d person n=%d top=(%d,%d %dx%d %.2f) "
+                    "realt=%.0fms vclock=%.1fs"
+                    % (i, len(vboxes), int(top[0]), int(top[1]),
+                       int(top[2]), int(top[3]), top[4],
+                       (time.time() - t0) * 1000.0, clk.t))
+            total += 1
+            clk.advance()
+    # 收尾：若仍在事件内，补 enough 无人帧强制结束（验证 stop 路径）。
+    # 直接喂无人（不跑 NPU——空输入必 0 检出，省算力且结果确定）。
+    if sm.state != ST_IDLE:
+        log("replay: %d empty frames to flush event" % (int(no_person_s / step_s) + 1))
+        client.call(proto.PRT_SET_BOXES, {"boxes": [], "ttl_ms": BOX_TTL_MS})
+        for _ in range(int(no_person_s / step_s) + 1):
+            actions = sm.on_detection(False)
+            if actions:
+                do_actions(client, actions, log)
+            clk.advance()
+    det.release()
+    log("replay done: vframes=%d person_frames=%d final_state=%s"
+        % (total, n_person, sm.state))
+    return 0 if sm.state == ST_IDLE else 1
+
+
+# ----------------------------------------------------------------------------
+# selftest：主机可跑，不需要设备
+# ----------------------------------------------------------------------------
+def selftest():
+    import numpy as np
+    ok = True
+
+    # 1) NV12<->RGB 往返（4:2:0 无损情形）
+    # 注意：不能用逐像素随机图——4:2:0 中 2×2 块共享一对 UV，相邻像素 UV 不同
+    # 时往返必然偏差（内容属性，非系数错误）。用 2×2 块同色图（块内 UV 恒定
+    # → 理论无损），误差只来自编码/解码取整 + limited-range 裁剪（≤3/255）。
+    rng = np.random.RandomState(42)
+    blocks = rng.randint(0, 256, (240, 320, 3), dtype="uint8")
+    rgb = np.repeat(np.repeat(blocks, 2, axis=0), 2, axis=1)   # (480,640,3)
+    rt = nv12_to_rgb(rgb_to_nv12(rgb, 640, 480), 640, 480)
+    diff = np.abs(rt.astype(int) - rgb.astype(int))
+    maxd = int(diff.max())
+    meand = float(diff.mean())
+    t1 = maxd <= 3 and meand < 1.0
+    print("  [1] nv12 roundtrip (2x2 blocks, 4:2:0 lossless): max=%d mean=%.2f -> %s"
+          % (maxd, meand, "PASS" if t1 else "FAIL"))
+    ok = ok and t1
+
+    # 2) 状态机脚本（虚拟时钟，1s/帧）
+    events = []
+
+    class Ck(object):
+        t = 1000.0
+
+        def __call__(self):
+            return Ck.t
+
+        def advance(self, s=1.0):
+            Ck.t += s
+
+    logs = []
+    sm = PersonEventState(no_person_timeout_s=15, min_event_s=3,
+                          now_fn=Ck(), log=lambda m: logs.append(m), cam="t")
+
+    def feed(has, n=1):
+        for _ in range(n):
+            events.extend(sm.on_detection(has))
+            Ck.advance(1.0)
+
+    feed(True, 1)                       # IDLE -> RECORDING
+    feed(True, 5)                       # 保持
+    feed(False, 10)                     # WAITING，10s < 15s 不结束
+    feed(True, 1)                       # 重置
+    feed(False, 16)                     # 16s > 15s -> stop (dur=33s >= 3)
+    t2 = (events == [("start_rec", events[0][1]), ("stop_rec", "clear")]
+          and sm.state == ST_IDLE)
+    print("  [2] state machine normal cycle: %d actions, final=%s -> %s"
+          % (len(events), sm.state, "PASS" if t2 else "FAIL"))
+    ok = ok and t2
+
+    # 3) too_short：人只出现 2s（< min_event 3s）
+    events2 = []
+    Ck.t = 2000.0
+    sm2 = PersonEventState(no_person_timeout_s=15, min_event_s=3,
+                           now_fn=Ck(), log=lambda m: None, cam="t")
+
+    def feed2(has, n=1):
+        for _ in range(n):
+            events2.extend(sm2.on_detection(has))
+            Ck.advance(1.0)
+
+    feed2(True, 2)                      # 出现 2s
+    feed2(False, 16)                    # 消失 -> dur=17s? 不：rec_start 到 stop
+    # dur = stop_t - rec_start = (2+16) - 0 = 18s >= 3 -> clear。
+    # 真正 too_short 需要 no_person_timeout < min_event 之外的时序，
+    # 用 timeout=2 构造：出现 1s + 无人 2s = dur 3s... 仍 >=3。
+    # 用 min_event=5, timeout=2: 出现 1s + 无人 2s -> dur=3 <5 -> too_short
+    events3 = []
+    Ck.t = 3000.0
+    sm3 = PersonEventState(no_person_timeout_s=2, min_event_s=5,
+                           now_fn=Ck(), log=lambda m: None, cam="t")
+
+    def feed3(has, n=1):
+        for _ in range(n):
+            events3.extend(sm3.on_detection(has))
+            Ck.advance(1.0)
+
+    feed3(True, 1)
+    feed3(False, 3)
+    t3 = (events2 == [("start_rec", events2[0][1]), ("stop_rec", "clear")]
+          and events3 == [("start_rec", events3[0][1]), ("stop_rec", "too_short")]
+          and sm3.state == ST_IDLE)
+    print("  [3] state machine too_short: clear=%s too_short=%s -> %s"
+          % (events2[-1], events3[-1], "PASS" if t3 else "FAIL"))
+    ok = ok and t3
+
+    # 4) clamp 边界
+    cs = clamp_boxes([(10.4, -5.0, 100, 50, 0.9),
+                      (590.0, 470.0, 100, 50, 0.8),
+                      (1.0, 1.0, 1.0, 5.0, 0.7)], 640, 480)
+    t4 = (cs == [{"x": 10, "y": 0, "w": 100, "h": 45},
+                 {"x": 590, "y": 470, "w": 50, "h": 10}])
+    print("  [4] clamp boxes: %s -> %s" % (cs, "PASS" if t4 else "FAIL"))
+    ok = ok and t4
+
+    print("SELFTEST %s" % ("OK" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+# ----------------------------------------------------------------------------
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="petrel-detector live (P4)")
+    ap.add_argument("--cam", choices=["rgb", "nir"], default=None)
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--replay", nargs="*", default=None,
+                    help="静态 .npz 帧源（全链路验证，真实 UDS）")
+    ap.add_argument("--replay-step-sec", type=float, default=1.0,
+                    help="replay 每帧虚拟时钟推进秒数（默认 1.0）")
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args(argv)
+
+    if args.selftest:
+        return selftest()
+    if not args.cam:
+        ap.error("--cam is required (unless --selftest)")
+
+    log = make_log(args.cam)
+    import threading
+    stop_evt = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *a: stop_evt.set())
+    signal.signal(signal.SIGINT, lambda *a: stop_evt.set())
+
+    if args.replay:
+        return run_replay(args.cam, args.config, args.replay,
+                          args.replay_step_sec, log)
+    return run_live(args.cam, args.config, stop_evt, log)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
