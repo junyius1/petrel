@@ -1,4 +1,5 @@
 #include "v4l2_capture.h"
+#include "cconfig.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -89,7 +90,70 @@ int v4l2_probe(const char *devpath, uint32_t width, uint32_t height,
 
 /* ---------- 打开 / 关闭 ---------- */
 
-int v4l2_cap_open(v4l2_cap_t *cap) {
+/* 配置化 V4L2 控制下发（2026-12-06）：
+ * 芯片默认 exposure_auto_priority=1；同链路 A/B 实测 AEP=1 → ~26.6 fps，
+ * AEP=0 → ~28.8 fps（PRD §2.2 修订）。V4L2 控制不跨进程持久——重启/USB
+ * 重枚举后复位，故每次 open（含重连）重下发。
+ * 注意：早期"15.7 fps vs 29 fps"的归因有误——15.7 实为 USB 线接松所致
+ *（与 AEP 无关），见 PRD §2.2 实测修订。
+ * 配置键支持两种形式：
+ *   0x........（hex ID）：直用该 V4L2 控制 ID（本方案主路径）。
+ *   普通名：VIDIOC_QUERY_EXT_CTRL 按名解析（仅对 int/menu 类控制有效）。
+ * 为何不统一按名：4.4 内核（本机 4.4.194）VIDIOC_QUERY_EXT_CTRL 按名查询
+ * ① 不接受 bool 类控制（AEP 即 bool → EINVAL），② 返回的是人类可读名
+ * "Exposure, Auto Priority" 而非 programmatic 名，匹配不可靠；老
+ * VIDIOC_QUERYCTRL 扫描更漏掉 AEP。而按 ID 的 QUERY_EXT_CTRL / G_CTRL /
+ * S_CTRL 在两台 EP17 相机上实测全部工作（2026-12-06 ctrlprobe）。
+ * V4L2_CID_EXPOSURE_AUTO_PRIORITY = 0x009a0903 属标准用户控制区，跨芯片
+ * 稳定（本设备头文件未定义该宏，故配置直接写 ID）。
+ * 单个控制缺失/失败只告警——另一相机可能没有该控制，不能因此拒开。 */
+struct apply_ctx { int fd; const char *cam; int n_ok; int n_fail; };
+
+static void apply_one(const char *name, const char *val, void *user) {
+    struct apply_ctx *ax = (struct apply_ctx *)user;
+    unsigned int cid;
+    if (name[0] == '0' && (name[1] == 'x' || name[1] == 'X')) {
+        cid = (unsigned int)strtoul(name, NULL, 16);      /* hex ID 直用 */
+    } else {
+        struct v4l2_query_ext_ctrl qc;
+        memset(&qc, 0, sizeof qc);
+        snprintf(qc.name, sizeof qc.name, "%s", name);
+        if (ioctl(ax->fd, VIDIOC_QUERY_EXT_CTRL, &qc) != 0) {
+            fprintf(stderr, "v4l2cap: [%s] control '%s' unavailable: %s\n",
+                    ax->cam, name, strerror(errno));
+            ax->n_fail++;
+            return;
+        }
+        cid = qc.id;
+    }
+    /* 老内核(4.4)头没有 VIDIOC_S_EXT_CTRL（单数）；逐个下发用始终存在的
+     * 遗留单数 VIDIOC_S_CTRL / VIDIOC_G_CTRL（v4l2_control{ id, value }），
+     * 跨内核最可移植。查询用 VIDIOC_QUERY_EXT_CTRL（按名解析，老内核亦有）。 */
+    struct v4l2_control sc = { .id = cid,
+                               .value = (uint32_t)strtol(val, NULL, 0) };  /* base 0：同 cconfig */
+    if (ioctl(ax->fd, VIDIOC_S_CTRL, &sc) != 0) {
+        fprintf(stderr, "v4l2cap: [%s] set %s=%s FAILED: %s\n",
+                ax->cam, name, val, strerror(errno));
+        ax->n_fail++;
+        return;
+    }
+    /* 读回确认（芯片可能裁剪取值） */
+    struct v4l2_control gc = { .id = cid };
+    int rb_ok = 0;
+    if (ioctl(ax->fd, VIDIOC_G_CTRL, &gc) == 0) {
+        rb_ok = 1;
+        if (gc.value != sc.value) {
+            fprintf(stderr, "v4l2cap: [%s] %s set=%u readback=%u MISMATCH\n",
+                    ax->cam, name, (unsigned)sc.value, (unsigned)gc.value);
+        }
+    }
+    if (rb_ok && gc.value == sc.value)
+        fprintf(stderr, "v4l2cap: [%s] %s=%u applied\n",
+                ax->cam, name, (unsigned)sc.value);
+    ax->n_ok++;
+}
+
+int v4l2_cap_open(v4l2_cap_t *cap, const cconfig_t *cfg) {
     int fd = open(cap->devpath, O_RDWR | O_NONBLOCK);
     if (fd < 0) { fprintf(stderr, "%s: open %s: %s\n", APP, cap->devpath, strerror(errno)); return -1; }
 
@@ -107,6 +171,17 @@ int v4l2_cap_open(v4l2_cap_t *cap) {
         sp.parm.capture.timeperframe.numerator = 1;
         sp.parm.capture.timeperframe.denominator = cap->fps;
         ioctl(fd, VIDIOC_S_PARM, &sp);
+    }
+
+    /* 配置化控制下发（AEP 等）：S_FMT/S_PARM 之后（部分驱动会重置控制），
+     * REQBUFS/STREAMON 之前。断连重连走同一路径 → 控制自动重下发。 */
+    {
+        char prefix[48];
+        snprintf(prefix, sizeof prefix, "cameras.%s.controls", cap->cam);
+        struct apply_ctx ax = { .fd = fd, .cam = cap->cam };
+        int n = cconfig_foreach_prefix(cfg, prefix, apply_one, &ax);
+        fprintf(stderr, "v4l2cap: [%s] controls: %d configured, %d ok, %d fail\n",
+                cap->cam, n, ax.n_ok, ax.n_fail);
     }
 
     struct v4l2_requestbuffers rb = { .count = cap->nbuf,

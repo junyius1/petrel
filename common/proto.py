@@ -21,7 +21,8 @@ response payload 约定：{"ok": true|false, "error": str(仅失败), ...各 typ
                         pipeline}
   SET_BOXES      请求: {"boxes": [{"x":int,"y":int,"w":int,"h":int}],
                           "ttl_ms": int(可选, 默认 1000)}
-                 坐标为 1024x768 录像分辨率像素；pipe 侧按 ttl_ms 持有，
+                 坐标为**当前采集/录像分辨率**像素（PRD 2026-12-06 后为 640x480，
+                 检测器输入与视频同分辨率 → 坐标恒等映射）；pipe 侧按 ttl_ms 持有，
                  过期自动停止绘制。空 boxes = 立即清除全部框。
                  应答: {"ok": true, "boxes": int, "ttl_ms": int}
   REQUEST_FRAME  请求: {"width": 640, "height": 480}（仅支持 640x480）

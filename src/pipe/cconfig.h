@@ -24,4 +24,13 @@ const char *cconfig_get(const cconfig_t *c, const char *key, const char *def);
 long        cconfig_geti(const cconfig_t *c, const char *key, long def);
 double      cconfig_getd(const cconfig_t *c, const char *key, double def);
 
+/*
+ * 前缀遍历：对每个以 prefix. 开头的键调用 cb(prefix 后的键, 值, user)。
+ * 用于 cameras.<cam>.controls.<name> 这类"键名动态"的配置段
+ * （2026-12-06：exposure_auto_priority 等控制项）。返回遍历到的条数。
+ */
+int cconfig_foreach_prefix(const cconfig_t *c, const char *prefix,
+                           void (*cb)(const char *subkey, const char *val, void *user),
+                           void *user);
+
 #endif

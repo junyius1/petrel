@@ -15,12 +15,21 @@ cameras:
   # by-id 稳定路径，禁止依赖 /dev/videoN
   rgb:
     v4l2_by_id: /dev/v4l/by-id/usb-C-ASPIRE_EP17WD_RGB_ASPIRE2105280141-video-index0
+    # 每次 open（含断连重连/USB 重枚举）由 petrel-pipe 自动 VIDIOC_S_CTRL 下发；
+    # V4L2 控制不持久——重启后回到芯片默认 AEP=1，RGB 帧率损失约 2fps（2026-12-06 实测）。
+    # controls 键为 V4L2 控制 ID（0x 十六进制）：4.4 内核按名查询不支持 bool 类
+    # 控制（AEP 即 bool），且返回人类可读名不可靠。0x009a0903 = 曝光自动优先级(AEP)。
+    controls:
+      0x009a0903: 0
   nir:
     v4l2_by_id: /dev/v4l/by-id/usb-C-ASPIRE_EP17LM_NIR_ASPIREIR2105280141-video-index0
+    # 同 ID（本设备实测一致）；NIR 芯片默认已是 0，下发为防御性
+    controls:
+      0x009a0903: 0
 
 capture:
-  width: 1024
-  height: 768
+  width: 640
+  height: 480
   fps: 30
   fourcc: MJPG
   reconnect_interval_sec: 2             # 断连重连间隔
@@ -40,7 +49,8 @@ pipeline:
     profile: high                       # High profile 100 + CABAC + trans8x8（MPP 1.4.0 实测配置）
 detector:
   model: /opt/petrel/models/yolov5n_640x480.rknn
-  # 检测帧：pipe 侧 RGA 降采样 640×480 NV12，无 letterbox，坐标 (×1.6, ×1.6) 映射回 1024×768
+  # 检测帧：pipe 侧 RGA 缓存的 clean 640×480 NV12（与视频同分辨率，无 letterbox）；
+  # 640×480 视频目标下坐标恒等映射（P2 时代 ×1.6 映射回 1024×768 已作废）
   input_width: 640
   input_height: 480
   target_classes: [person]              # V1 仅 person

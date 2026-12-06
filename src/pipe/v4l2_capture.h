@@ -17,10 +17,13 @@
 #include <sys/types.h>
 #include <time.h>
 
+#include "cconfig.h"
+
 #define V4L2_MAX_BUFS 16
 
 typedef struct {
     char  devpath[256];        /* by-id 全路径 */
+    char  cam[16];             /* 相机名 rgb/nir（定位 cameras.<cam>.controls 配置段） */
     uint32_t width, height;
     uint32_t fps;
     int     nbuf;
@@ -67,8 +70,9 @@ typedef struct {
 int v4l2_probe(const char *devpath, uint32_t width, uint32_t height,
                uint32_t fps, char *detail, size_t detail_sz);
 
-/* 打开设备 + 配置 MMAP + STREAMON。失败返回 -1（errno 保留在 *errno_ptr 可选）。 */
-int  v4l2_cap_open(v4l2_cap_t *cap);
+/* 打开设备 + 配置 MMAP + STREAMON。失败返回 -1。
+ * cfg 用于 cameras.<cam>.controls.<name> 控制段（可为 NULL = 不下发控制）。 */
+int  v4l2_cap_open(v4l2_cap_t *cap, const cconfig_t *cfg);
 /* 停止采集并关闭 fd（幂等）。 */
 void v4l2_cap_close(v4l2_cap_t *cap);
 

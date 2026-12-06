@@ -2,7 +2,7 @@
  * petrel-pipe — 单路硬件视频管线守护进程（P3：全硬件管线 + UDS 业务接口）
  *
  * 每路一个实例（systemd），单线程 poll 模型：
- *   V4L2 MJPG 1024x768（by-id）
+ *   V4L2 MJPG 640x480（by-id，PRD 2026-12-06 修订）
  *     -> hwpipe：MPP MJPEG 硬解 (NV16) -> RGA NV16->NV12 -> RGA 绿框
  *                -> MPP H.264 硬编（E1 零拷贝 import RGA fd）
  *     -> recorder：编码包 copy-mux 进 frag MP4（start_rec/stop_rec 控制）
@@ -119,8 +119,8 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    uint32_t width  = (uint32_t)cconfig_geti(cfg, "capture.width", 1024);
-    uint32_t height = (uint32_t)cconfig_geti(cfg, "capture.height", 768);
+    uint32_t width  = (uint32_t)cconfig_geti(cfg, "capture.width", 640);
+    uint32_t height = (uint32_t)cconfig_geti(cfg, "capture.height", 480);
     uint32_t fps    = (uint32_t)cconfig_geti(cfg, "capture.fps", 30);
     int      nbuf   = (int)cconfig_geti(cfg, "capture.frame_queue", 8);
     long     recon_ms = cconfig_geti(cfg, "capture.reconnect_interval_sec", 2) * 1000;
@@ -137,6 +137,7 @@ int main(int argc, char **argv) {
     v4l2_cap_t cap; memset(&cap, 0, sizeof cap);
     cap.fd = -1;
     snprintf(cap.devpath, sizeof cap.devpath, "%s", devpath);
+    snprintf(cap.cam, sizeof cap.cam, "%s", cam);
     cap.width = width; cap.height = height; cap.fps = fps;
     cap.nbuf = nbuf;
     cap.watchdog_ms = (int)(watchdog_s > 0 ? watchdog_s : 5) * 1000;
@@ -207,7 +208,7 @@ int main(int argc, char **argv) {
             int due = (recon_backoff_ms == 0) ||
                       (now.tv_sec > t_next_attempt.tv_sec ||
                        (now.tv_sec == t_next_attempt.tv_sec && now.tv_nsec >= t_next_attempt.tv_nsec));
-            if (due && v4l2_cap_open(&cap) == 0) {
+            if (due && v4l2_cap_open(&cap, cfg) == 0) {
                 recon_backoff_ms = recon_ms;               /* 成功后下次失败从基线退避 */
                 log_line(cam, "capture OPEN %ux%u@%u (reconnects=%llu)",
                          cap.width, cap.height, cap.fps, (unsigned long long)cap.reconnects);

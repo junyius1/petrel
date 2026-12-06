@@ -105,3 +105,18 @@ double cconfig_getd(const cconfig_t *c, const char *key, double def) {
     if (!v || !*v) return def;
     return strtod(v, NULL);
 }
+
+int cconfig_foreach_prefix(const cconfig_t *c, const char *prefix,
+                           void (*cb)(const char *subkey, const char *val, void *user),
+                           void *user) {
+    if (!c || !cb) return 0;
+    size_t plen = strlen(prefix);
+    int n = 0;
+    for (int i = 0; i < c->n; i++) {
+        if (strncmp(c->kv[i].key, prefix, plen) == 0 && c->kv[i].key[plen] == '.') {
+            cb(c->kv[i].key + plen + 1, c->kv[i].val, user);
+            n++;
+        }
+    }
+    return n;
+}

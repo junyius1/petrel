@@ -651,3 +651,60 @@ PRODUCTION: RGA box -> fd direct to MPP encode, no full-frame CPU copy
   破坏堆（自检读回全 0 / `free(): invalid pointer`）。顺序对齐 `hwpipe_live_probe.c`。
 - **cconfig 数值解析**：`strtol(v, 0)`（base 0）才支持 `0xff2c9615` 十六进制；
   base 10 会静默解析成 0（曾导致"绿框自检全 0"的假故障——硬件路径其实正确）。
+
+
+## 15. 第五轮实测：640×480 目标、AEP 控制自动化与 USB 链路陷阱（2026-12-06）
+
+### 15.1 USB 链路质量是帧率最大变量（曾误判为 AEP）
+
+**现象**：RGB（EP17WD）640×480 MJPG 帧率塌到 ~16 fps。
+
+**误判过程**：最初把 15.7 fps 归因于 `exposure_auto_priority=1`（"置 0 后 29 fps"）。
+实际排查发现该归因不成立——16 fps 与以下**全部**变量无关：
+
+- AEP（=0/=1 同样 16）
+- 分辨率（320×240 / 480×360 / 640×480 同样 ~16）
+- 请求帧率（15/20/25/30 全请求，交付 ~14–16）
+- 消费速度（紧循环 DQBUF / 每帧 sleep 4ms / `--no-pipeline` 纯 V4L2，全部 ~16）
+- MPP 管线（`--no-pipeline` 与全管线帧率一致 → 瓶颈在采集层）
+
+**真因**：RGB 的 USB 线接松。插紧后同链路：RGB ~28.5–28.9 / NIR ~28.9–29.7 fps。
+期间链路状态多次在 16↔29 之间跳变，与物理插拔/触碰强相关。
+
+**诊断特征（沉淀）**：帧率对一切软件变量（AEP/分辨率/请求帧率/消费模式/管线开关）
+不敏感、只对链路物理状态敏感 → 查 USB 物理连接与协商速率
+（`/sys/bus/usb/devices/*/speed` 应为 480Mbps），再看 by-id 路径是否漂移
+（重枚举后 `/dev/videoN` 会变，本项目一律 by-id）。
+
+### 15.2 AEP 真实增益（健康链路下 A/B）
+
+| 配置 | RGB 640×480 raw V4L2 交付 |
+|---|---|
+| AEP=1（芯片默认） | ~26.6 fps |
+| AEP=0 | ~28.5–28.9 fps |
+
+AEP 有效但增益有限（~+2 fps）。PRD 据此要求生产启动**自动下发 AEP=0**：
+`cameras.<cam>.controls.0x009a0903: 0`，petrel-pipe 在每次 `open()`（含断连重连、
+USB 重枚举）后 `VIDIOC_S_CTRL` 逐条下发并读回确认，失败只告警不拒开
+（另一相机可能没有该控制）。
+
+### 15.3 内核 4.4 V4L2 控制按名查询不可用（bool 控制）
+
+本机 kernel 4.4.194 的 `VIDIOC_QUERY_EXT_CTRL`：
+
+- **按名查询只接受 int/menu 类控制**；AEP 是 bool → `EINVAL`。
+- 按 ID 查询可用，但返回**人类可读名**（`Exposure, Auto Priority`），
+  与 v4l2-ctl 显示的 programmatic 名不一致——按名匹配不可靠。
+- 老 `VIDIOC_QUERYCTRL` 扫描只命中 14 个控制，漏掉 AEP。
+
+**结论**：`controls` 配置段键名支持两种形式——`0x........`（hex 控制 ID，主路径）
+与普通控制名（best-effort 按名解析）。AEP 用 ID `0x009a0903`
+（= V4L2_CID_EXPOSURE_AUTO_PRIORITY，标准用户控制区，跨芯片稳定；
+本机头文件未定义该宏）。下发/读回用遗留单数 `VIDIOC_S_CTRL`/`VIDIOC_G_CTRL`
+（`v4l2_control{ id, value }`）——4.4 头文件没有 `VIDIOC_S_EXT_CTRL` 单数变体。
+
+### 15.4 设备 v4l2-ctl 版本限制
+
+设备 v4l2-ctl 过旧，**不支持逗号多控制**（`-c a=1,b=2` → `EINVAL`）。
+自动化脚本/诊断必须逐条 `-c`，且设置后逐条 `-C` 读回验证
+（`-C` 多控制同样会 `failed: Invalid argument`）。
