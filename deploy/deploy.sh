@@ -1,0 +1,178 @@
+#!/bin/sh
+# ============================================================================
+# Petrel NVR V1 — RK3399Pro 部署脚本（PRD §15 交付物）
+#
+# 用法:
+#   ./deploy.sh --host firefly@192.168.31.208          # 远程部署（开发机执行）
+#   ./deploy.sh --local                                 # 在设备上就地部署当前源码树
+#   ./deploy.sh --host ... --model /path/x.rknn         # 指定 .rknn
+#   ./deploy.sh --host ... --creds /path/credentials.local.yaml
+#   ./deploy.sh --local --stop                          # 停止并禁用全部服务（保留数据）
+#
+# 目标布局 /opt/petrel:
+#   bin/petrel-pipe   编译产物（C；用仓库内已构建二进制，或设备端 cmake 构建）
+#   src/{common,detector,ctrl}/  common/  源码
+#   config/config.local.yaml     运行配置（首启从 example 生成，不覆盖现场调参）
+#   credentials.local.yaml       秘密（600；--creds 提供或设备已有）
+#   models/yolov5n_640x480.rknn
+#   data/{recordings,state,logs}
+#
+# 幂等可重复；systemd 单元 Restart=always；不删除数据目录。
+# 注意：本脚本以 tar 流传输源码（规避 scp 目录嵌套坑），单文件传输模型/凭据。
+# ============================================================================
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+HOST=""
+LOCAL=0
+MODEL=""
+CREDS=""
+ACTION="deploy"
+INSTALL=/opt/petrel
+TARBALL=/tmp/petrel-src-$$
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --host) HOST="$2"; shift 2 ;;
+    --local) LOCAL=1; shift ;;
+    --model) MODEL="$2"; shift 2 ;;
+    --creds) CREDS="$2"; shift 2 ;;
+    --stop) ACTION="stop"; shift ;;
+    *) echo "unknown arg: $1"; exit 2 ;;
+  esac
+done
+
+# 在设备上执行命令
+run() {
+  if [ "$LOCAL" -eq 1 ]; then sh -c "$1"; else ssh "$HOST" "$1"; fi
+}
+# 传输单个本地文件到设备绝对路径
+put_file() {
+  if [ "$LOCAL" -eq 1 ]; then mkdir -p "$(dirname "$2")"; cp "$1" "$2";
+  else scp "$1" "$HOST":"$2"; fi
+}
+
+# ---------------------------------------------------------------- 停止/卸载
+if [ "$ACTION" = "stop" ]; then
+  for u in petrel-ctrl petrel-detector-nir petrel-detector-rgb petrel-pipe-nir petrel-pipe-rgb; do
+    run "systemctl disable --now $u 2>/dev/null || true"
+  done
+  echo "已停止并禁用全部 petrel 服务（数据保留在 $INSTALL/data）"
+  exit 0
+fi
+[ -n "$HOST" ] || [ "$LOCAL" -eq 1 ] || { echo "需要 --host 或 --local"; exit 2; }
+
+# ---------------------------------------------------------------- [1] 前置检查
+echo "==> [1/6] 前置检查"
+run "id firefly >/dev/null 2>&1 || { echo '缺 firefly 用户'; exit 1; }"
+run "command -v cmake >/dev/null || { echo '缺 cmake（构建 petrel-pipe）'; exit 1; }"
+run "command -v ffmpeg >/dev/null || { echo '缺 ffmpeg（录像 mux）'; exit 1; }"
+run "command -v smbclient >/dev/null || { echo '缺 smbclient（NAS 同步）'; exit 1; }"
+run "command -v python3 >/dev/null || { echo '缺 python3'; exit 1; }"
+run "ls /usr/lib/librknn_api.so >/dev/null 2>&1 || { echo '缺 librknn_api.so（NPU 驱动包）'; exit 1; }"
+run "systemctl is-active npu-S11 >/dev/null 2>&1 || { echo 'npu-S11 未激活（RK1808 不可用）'; exit 1; }"
+run "ls /dev/v4l/by-id/usb-C-ASPIRE_EP17WD_RGB_*-video-index0 >/dev/null 2>&1 || { echo 'RGB by-id 缺失'; exit 1; }"
+run "ls /dev/v4l/by-id/usb-C-ASPIRE_EP17LM_NIR_*-video-index0 >/dev/null 2>&1 || { echo 'NIR by-id 缺失'; exit 1; }"
+echo "    前置 OK"
+
+# ---------------------------------------------------------------- [2] 目录
+echo "==> [2/6] 创建部署目录"
+run "mkdir -p $INSTALL/bin $INSTALL/src/common $INSTALL/src/detector $INSTALL/src/ctrl \
+       $INSTALL/common $INSTALL/config $INSTALL/models $INSTALL/lib \
+       $INSTALL/data/recordings $INSTALL/data/state $INSTALL/data/logs"
+run "chown -R firefly:firefly $INSTALL && chmod 755 $INSTALL"
+
+# ---------------------------------------------------------------- [3] 源码（tar 流）
+echo "==> [3/6] 安装源码与配置"
+# 打包源码（相对 ROOT）：common/ src/detector/ src/ctrl/ config/ deploy/systemd/
+# 以及已构建二进制（若存在）
+TAR_ITEMS="common src/detector src/ctrl src/pipe config deploy/systemd"
+[ -f "$ROOT/src/pipe/petrel-pipe" ] && TAR_ITEMS="$TAR_ITEMS src/pipe/petrel-pipe"
+( cd "$ROOT" && tar czf "$TARBALL" $TAR_ITEMS )
+if [ "$LOCAL" -eq 1 ]; then
+  rm -rf /tmp/petrel-deploy-src && mkdir -p /tmp/petrel-deploy-src && tar xzf "$TARBALL" -C /tmp/petrel-deploy-src
+else
+  scp "$TARBALL" "$HOST:/tmp/petrel-deploy.tar.gz"
+  run "rm -rf /tmp/petrel-deploy-src && mkdir -p /tmp/petrel-deploy-src && tar xzf /tmp/petrel-deploy.tar.gz -C /tmp/petrel-deploy-src"
+fi
+# 落到 /opt/petrel（common/ 与 src/ 分开摆放，匹配 CMake 与 Python 布局）
+run "S=/tmp/petrel-deploy-src
+    rm -rf $INSTALL/common $INSTALL/src/detector $INSTALL/src/ctrl
+    cp -r $S/common      $INSTALL/common
+    cp -r $S/src/detector $INSTALL/src/detector
+    cp -r $S/src/ctrl     $INSTALL/src/ctrl
+    cp -r $S/config/config.example.yaml $INSTALL/config/config.example.yaml
+    [ -f $INSTALL/config/config.local.yaml ] || cp $S/config/config.example.yaml $INSTALL/config/config.local.yaml
+    if [ -f $S/src/pipe/petrel-pipe ]; then cp $S/src/pipe/petrel-pipe $INSTALL/bin/petrel-pipe; chmod +x $INSTALL/bin/petrel-pipe; fi
+    find $INSTALL -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true"
+echo "    源码已安装（config.local.yaml 首启生成，已存在则保留）"
+
+# ---------------------------------------------------------------- [4] 模型
+echo "==> [4/6] 安装模型"
+if [ -n "$MODEL" ]; then
+  put_file "$MODEL" "$INSTALL/models/yolov5n_640x480.rknn"
+elif [ -f "$ROOT/models/yolov5n_640x480.rknn" ]; then
+  put_file "$ROOT/models/yolov5n_640x480.rknn" "$INSTALL/models/yolov5n_640x480.rknn"
+else
+  if run "test -f $INSTALL/models/yolov5n_640x480.rknn"; then
+    echo "    使用设备已有模型"
+  else
+    echo "错误：找不到 .rknn（--model 指定 / 放 models/yolov5n_640x480.rknn / 设备已有）"; exit 1
+  fi
+fi
+
+# ---------------------------------------------------------------- [5] 凭据
+echo "==> [5/6] 检查凭据"
+if [ -n "$CREDS" ]; then
+  put_file "$CREDS" "$INSTALL/credentials.local.yaml"
+else
+  run "test -f $INSTALL/credentials.local.yaml" \
+    || { echo "错误：设备缺 $INSTALL/credentials.local.yaml（用 --creds 提供）"; exit 1; }
+fi
+run "chmod 600 $INSTALL/credentials.local.yaml && chown firefly:firefly $INSTALL/credentials.local.yaml"
+run "grep -q 'smb_username:' $INSTALL/credentials.local.yaml && grep -q 'smb_password:' $INSTALL/credentials.local.yaml" \
+  || { echo "错误：credentials 缺 nas.smb_username / smb_password"; exit 1; }
+
+# ---------------------------------------------------------------- [6] 二进制 + 服务
+echo "==> [6/6] 安装 petrel-pipe 并启用服务"
+if ! run "test -x $INSTALL/bin/petrel-pipe"; then
+  # 设备端 cmake 构建：tar 已含 src/pipe/*.c + common/（proto.h）
+  run "rm -rf /tmp/petrel-cbuild && mkdir -p /tmp/petrel-cbuild
+       cp -r /tmp/petrel-deploy-src/src/pipe /tmp/petrel-cbuild/pipe
+       cp -r /tmp/petrel-deploy-src/common /tmp/petrel-cbuild/common"
+  run "test -n \"\$(ls /tmp/petrel-cbuild/pipe/*.c 2>/dev/null)\" || { echo 'C 源码缺失，无法构建 petrel-pipe'; exit 1; }"
+  run "cd /tmp/petrel-cbuild && mkdir -p build && cd build && cmake ../pipe -DCMAKE_BUILD_TYPE=Release && make -j2 && cp petrel-pipe $INSTALL/bin/petrel-pipe && chmod +x $INSTALL/bin/petrel-pipe"
+fi
+
+# systemd 单元
+for u in petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
+  if [ "$LOCAL" -eq 1 ]; then
+    cp "/tmp/petrel-deploy-src/deploy/systemd/$u.service" "/etc/systemd/system/$u.service"
+  else
+    scp "$ROOT/deploy/systemd/$u.service" "$HOST:/etc/systemd/system/$u.service"
+  fi
+done
+run "systemctl daemon-reload"
+for u in petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
+  run "systemctl enable $u"
+done
+run "mkdir -p /run/petrel && chown firefly:firefly /run/petrel"
+for u in petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
+  run "systemctl restart $u"
+done
+sleep 3
+run "systemctl --no-pager --lines=0 status petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl 2>/dev/null | grep -E 'Active:' || true"
+
+# 清理
+[ "$LOCAL" -eq 1 ] && rm -f "$TARBALL"
+run "rm -rf /tmp/petrel-deploy-src /tmp/petrel-deploy.tar.gz /tmp/petrel-cbuild 2>/dev/null || true"
+
+echo ""
+echo "============================================================"
+echo " 部署完成。"
+echo "   日志:   journalctl -u petrel-pipe-rgb -f   (各单元同)"
+echo "   录像:   $INSTALL/data/recordings/<cam>/<date>/"
+echo "   队列:   $INSTALL/data/state/sync_queue.db"
+echo "   配置:   $INSTALL/config/config.local.yaml"
+echo "   验证:   见 TEST_REPORT.md（A01-A15）"
+echo "============================================================"

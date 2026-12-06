@@ -1,6 +1,6 @@
 [Unit]
 Description=Petrel NVR — live person detector + event recorder (NIR, RKNN/NPU)
-Documentation=file:/opt/petrel/docs/ARCHITECTURE.md
+Documentation=file:/opt/petrel/ARCHITECTURE.md
 Wants=npu-S11.service petrel-pipe-nir.service
 After=network.target local-fs.target npu-S11.service petrel-pipe-nir.service
 # 每相机一个自治进程（P4）：request_frame -> RKNN -> set_boxes -> 人物事件

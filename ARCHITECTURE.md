@@ -1,0 +1,176 @@
+# Petrel NVR V1 — 系统架构
+
+**设备**：Firefly RK3399Pro AIO（aarch64 / Ubuntu 18.04.5 / 内核 4.4.194）
++ RK1808 NPU（PCIe，RKNN 1.7.5）+ 两路 USB 摄像头（RGB EP17WD / NIR EP17LM）。
+
+**成功标准（PRD §15）**：双路稳定采集，NPU 实时 person 检测，自动产出带检测
+框的事件录像，可靠上传 NAS，ntfy 推送告警。
+
+---
+
+## 1. 进程拓扑（5 个自治进程）
+
+```
+                 ┌────────────────────────────────────────────┐
+                 │  petrel-pipe --cam rgb   (C, systemd)      │
+  USB RGB  ─────▶│  V4L2 MJPG → MPP 硬解 → RGA → MPP 硬编 →  │──▶ /run/petrel/pipe-rgb.sock (UDS)
+  EP17WD       │  recorder(frag MP4)                          │
+                 └────────────────────────────────────────────┘
+                 ┌────────────────────────────────────────────┐
+  USB NIR  ─────▶│  petrel-pipe --cam nir   (C, systemd)      │──▶ /run/petrel/pipe-nir.sock (UDS)
+  EP17LM       └────────────────────────────────────────────┘
+
+  ┌───────────────────────────┐     UDS      ┌───────────────────────────┐
+  │ petrel-detector --cam rgb │ ────────────▶│ petrel-pipe (rgb)         │
+  │  (Python, live.py)        │  req_frame / │   拉帧/画框/启停录像      │
+  │  RKNN 推理 + 事件状态机    │  set_boxes / │                          │
+  │  start/stop_rec + ntfy    │  start/stop  │                          │
+  └───────────────────────────┘              └───────────────────────────┘
+  ┌───────────────────────────┐     UDS      ┌───────────────────────────┐
+  │ petrel-detector --cam nir │ ────────────▶│ petrel-pipe (nir)         │
+  └───────────────────────────┘              └───────────────────────────┘
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ petrel-ctrl (Python, main.py) —— 单实例(flock)             │
+  │  扫描 recs/**.mp4 → SQLite 队列 → smbclient 事务上传 NAS   │
+  │  存储监控 + 系统 ntfy（nas_offline/recovered/low_storage/  │
+  │  sync_backlog）；崩溃恢复对账；离线指数退避                 │
+  └────────────────────────────────────────────────────────────┘
+```
+
+**隔离原则（PRD §10）**：每相机 pipe/detector 各一个进程，一路崩溃不影响
+另一路；ctrl 崩溃只影响同步与系统告警，不影响采集/检测/录像；ntfy/NAS 故障
+只记日志/退避，永不卡主路径（P6 已把 ntfy 改异步，详见 P6_ACCEPTANCE §1）。
+
+| 单元 | 语言 | 源码 | 职责 |
+|---|---|---|---|
+| petrel-pipe ×2 | C99 | `src/pipe/` | 采集/画框/编码/录像 + UDS 服务端 |
+| petrel-detector ×2 | Py3.6 | `src/detector/live.py` | NPU 推理 + 人物事件状态机 + start/stop_rec + 事件 ntfy |
+| petrel-ctrl ×1 | Py3.6 | `src/ctrl/main.py` | NAS 同步队列 + 存储监控 + 系统 ntfy |
+
+## 2. 数据通路（每相机）
+
+### 2.1 视频通路（pipe 内，全硬件 E1 零拷贝）
+
+```
+V4L2 MJPG 640×480@30 (by-id, AEP=0 每次 open 下发)
+  → MPP MJPEG 硬解 (NV16)
+  → RGA NV16→NV12 (NV12 = 检测/编码公共平面)
+  → RGA 绿框叠加 (box_color_word=0xff2c9615, RGBA→NV12 逐字节直通, 真绿)
+  → MPP H.264 硬编 (import RGA DMA fd 零拷贝; High/100/CABAC/trans8x8; ~30fps)
+  → recorder: 编码包 -c:v copy 进 frag MP4
+      (-movflags frag_keyframe+empty_moov+default_base_moof)
+```
+
+背压：hwpipe busy>1 时跳过该帧（V4L2 侧自然丢帧，无无限增长队列）。
+**clean 帧**：RGA 转换后的 NV12 同时缓存一帧干净副本供 detector 拉取
+（`PRT_REQUEST_FRAME` 返回 460800 B NV12），detector 画框与录像通路互不干扰。
+
+### 2.2 检测通路（detector，2–5 fps 自节流）
+
+```
+pipe.request_frame(640×480 NV12)          ← UDS
+  → nv12_to_rgb (numpy 向量化, BT.601 limited, **int32**)
+  → RKNN 推理 (RK1808, ~13ms) + decode_yolo (numpy NMS, person=cls0)
+  → to_video(640,480,640,480 恒等) + clamp_boxes
+      (+ box_filter：zones 排除区 / min_area / min_wh / max_wh, 按相机配置)
+  → pipe.set_boxes(boxes, ttl=2000ms)     ← 绿框烧入录像
+  → PersonEventState.on_detection(有人?)
+      IDLE→RECORDING(start_rec) / RECORDING→WAITING_FOR_CLEAR
+      →无人≥no_person_timeout_sec→ stop_rec →IDLE
+      (事件 < min_event_sec → too_short, 删文件)
+  → ntfy 事件告警 (event_start/event_end, 异步 worker)
+```
+
+640×480 视频目标下检测坐标与视频坐标**恒等**（P2 时代 ×1.6 映射已作废）。
+NIR 右缘灯/三脚架静态误检用 `box_filter.zones` 空间排除区消除（P5 标定：
+area/wh/conf 单特征均无法分离，空间位置才是完美判别，详见 P5_ACCEPTANCE §4）。
+
+## 3. UDS 协议（`common/proto.{h,py}`，pipe/detector 共享）
+
+- socket：`/run/petrel/pipe-<cam>.sock`（`/run` tmpfs，重启清空）
+- 帧：`[1B type][4B big-endian length][payload]`，payload 为 UTF-8 JSON
+- 类型：`SET_BOXES=1`（boxes+ttl_ms）/ `REQUEST_FRAME=2`（回 raw NV12）/
+  `START_REC=3`（{event}）/ `STOP_REC=4`（回 file/bytes/duration_ms）/
+  `STATS=5` / `PING=6`
+
+## 4. NAS 同步事务（ctrl，PRD §6.3/§6.4）
+
+SQLite 队列（`PENDING/UPLOADING/VERIFYING/SYNCED/RETRY`，每状态变更即
+commit，重启不丢）。单任务流水线（铁律：**远端正式文件验证通过前绝不删
+本地**）：
+
+```
+扫描 recs/<cam>/<date>/*.mp4（跳过 .incomplete/.pid/0B/age<10s）
+  → 本地 size + SHA-256
+  → smbclient put .part（逐级 mkdir，认证经 -A 600 文件，密码不进命令行）
+  → ls 验远端 size
+  → get 回读 .part 验 SHA-256
+  → rename .part → 正式名（同目录原子）
+  → ls 确认正式文件
+  → 记 SYNCED → 删本地（delete 模式）
+失败 → RETRY 指数退避（10s×2^n ≤300s）+ 连续失败 ntfy；
+NAS 恢复自动续传；.part 重传幂等覆盖（不重复上传）。
+崩溃恢复：启动对账 UPLOADING/VERIFYING 悬挂任务（远端正式 OK→补 SYNCED
+删本地；仅 .part→删 .part 重传；NAS 不可达→不动本地只退避）。
+```
+
+smbclient 封装见 `src/ctrl/smb_sync.py`（每次操作独立子进程，会话/超时不
+跨调用残留；设备 smbclient 4.7.6 不支持 `mkdir -p` 多级，已踩坑改逐级）。
+
+## 5. ntfy（`src/common/ntfy_client.py`）
+
+- 纯标准库 urllib（设备无 requests），**异步**：send() 只做 dedup/限频预检
+  + 入队即返回，HTTP+有限重试在守护 worker 线程；队列有界(32)满则丢弃。
+- 告警类型：`event_start`/`event_end`（detector 发）+ `nas_offline`/
+  `nas_recovered`/`low_storage`/`sync_backlog`（ctrl 发）。
+- token 在 `credentials.local.yaml`（600，不入 git）；ntfy 宕机只记日志
+  （P6 修复：同步版会阻塞检测主循环 10–27s）。
+
+## 6. 配置与凭据分层（PRD §14.13）
+
+| 文件 | 内容 | 入库 |
+|---|---|---|
+| `config/config.example.yaml` → 部署为 `config.local.yaml` | 运行参数（采集/检测/事件/录像/NAS 运行/ctrl/ntfy 运行） | ✅ |
+| `credentials.local.yaml`（chmod 600） | `nas.smb_username/password`、`ntfy.token` | ❌（.gitignore） |
+
+ctrl 启动时合并：凭据**只填充** config 缺省字段，config 显式值优先
+（部署可覆盖/测试可指向别处）。
+
+## 7. 目录约定（部署态 /opt/petrel）
+
+```
+/opt/petrel/
+  bin/petrel-pipe                 # C 构建产物（cmake）
+  src/{detector,ctrl,pipe}/       # Python 源码（C 源码留仓库）
+  common/{proto.py,cred.py,ntfy_client.py,pipe_client.py}
+  models/yolov5n_640x480.rknn     # SHA256 见 docs/MODEL_PROVENANCE.md
+  config/config.local.yaml
+  credentials.local.yaml          # 600
+  data/{recordings,state,logs}
+  state/sync_queue.db             # SQLite 同步队列（.lock 单实例锁）
+```
+
+运行期：`/run/petrel/pipe-<cam>.sock`（UDS）+ `/run/petrel/nas_auth`
+（SMB 认证 600，重启清空=凭据不落地持久）。录像
+`data/recordings/<cam>/<YYYY-MM-DD>/<cam>_<event>_<startUTC>.mp4`。
+
+## 8. 生命周期与 systemd
+
+`deploy/systemd/`：`petrel-pipe-{rgb,nir}` → `petrel-detector-{rgb,nir}`
+（Wants/After 对应 pipe）+ `petrel-ctrl`（Wants network-online）。全部
+`Restart=always`。pipe SIGTERM 收尾 = 停录像（ffmpeg 正常落 moof）后
+`_exit(0)`（MPP 1.4.0 静态析构会 abort，长驻期不 create/destroy MPP）；
+detector SIGTERM = 停进行中录像 + flush ntfy 后退出，重启状态机从 IDLE
+重建；pipe 启动清理 stale `.incomplete`/`.pid`；ctrl 启动 flock 单实例 +
+队列对账。
+
+## 9. 设计决策索引（详见各 P* 文档）
+
+- 640×480 目标 + AEP 自动下发、USB 链路误判更正 → `docs/P3_ACCEPTANCE.md`
+- 全硬件管线（MPP/RGA/零拷贝）/frag MP4 可恢复 → P3 + `HARDWARE_COMPATIBILITY.md`
+- 每相机自治进程 / 状态机 4 态 / int32 颜色转换坑 → `docs/P4_ACCEPTANCE.md`
+- 几何 vs 空间排除区（NIR 误检标定证伪过程）→ `docs/P5_ACCEPTANCE.md`
+- ntfy 异步化 / finalize 竞态年龄保护 → `docs/P6_ACCEPTANCE.md`
+- NPU 驱动装机/故障恢复 → `docs/NPU_RECOVERY.md`
+- 模型来源与 SHA256 → `docs/MODEL_PROVENANCE.md`

@@ -1,6 +1,6 @@
 [Unit]
 Description=Petrel NVR — NAS SMB sync service + storage monitor + system alerts
-Documentation=file:/opt/petrel/docs/ARCHITECTURE.md
+Documentation=file:/opt/petrel/ARCHITECTURE.md
 Wants=network-online.target
 After=network-online.target local-fs.target
 # 单进程（P5）：扫描 recordings 已完成 .mp4 -> SQLite 持久队列 ->
