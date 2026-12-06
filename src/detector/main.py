@@ -2,100 +2,296 @@
 """
 petrel-detector — RKNN / RK1808 NPU 人员检测（YOLOv5n）
 
-架构：
-  petrel-pipe (每路) --UDS--> 本进程（单进程，两路轮询，自节流拉帧 2–5fps）
-  帧：640x480 NV12（pipe 侧 RGA 降采样，无 letterbox）
-  推理：librknn_api.so（RKNN 1.x C API，ctypes 绑定）-> RK1808 NPU（PCIe）
-  输出：person 框，坐标线性映射回 1024x768 录像分辨率，推给 pipe(set_boxes) + 上抛 ctrl
+架构（P2）：
+  帧源（P2：静态 .npz，主机侧已解码为 640×480 RGB uint8；P3：pipe UDS request_frame 活帧）
+    -> RKNN 1.x C API（rknn_bind.py，纯 ctypes，无第三方依赖）-> RK1808 NPU（PCIe）
+    -> 3 个 raw 卷积张量反量化 -> decode_yolo.py（numpy NMS + person 过滤）
+    -> 框坐标 (×1.6) 线性映射回 1024×768 录像分辨率
+  P3 在此接 set_boxes（画框）+ 上抛 ctrl（事件语义）；P2 只产 person 框并记录证据。
 
-模型链（主机侧离线完成，P2）：
-  YOLOv5n .pt -> ONNX(640x480 静态输入) -> rknn-toolkit 1.x(target_platform=rk3399pro)
-  -> models/yolov5n_640x480.rknn
+模型链（主机侧离线完成，见 scripts/convert_yolov5n_rknn.py + docs/MODEL_PROVENANCE.md）：
+  YOLOv5n .pt -> ONNX(640×480 静态输入, NMS 外置) -> rknn-toolkit 1.x int8 -> .rknn
 
-本文件当前为 P0 骨架：依赖自检 + 参数解析 + 就绪横幅。
-真实 RKNN 推理在 P2 由 rknn_bind.py + rknn_yolo.py 填充。
+设备依赖：仅 numpy + ctypes（librknn_api.so 由 ctypes 加载）。无 cv2/PIL/onnxruntime/rknnlite。
 """
 from __future__ import print_function
+
 import argparse
 import os
 import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)  # rknn_bind / decode_yolo 与本文件同目录
 
 
+# ----------------------------------------------------------------------------
+# 配置
+# ----------------------------------------------------------------------------
 def load_config(path):
-    """读取 config 的 detector 段（P0 仅验证可读）。"""
+    """读取 config 的 detector 段。缺文件/缺段返回 {}（各字段用默认值）。"""
     if not path or not os.path.exists(path):
         return {}
-    import yaml  # python3-yaml (设备)
+    import yaml  # python3-yaml（设备自带）
     with open(path) as f:
         cfg = yaml.safe_load(f) or {}
-    return cfg.get("detector", {})
+    return cfg.get("detector", {}) or {}
 
 
-def selfcheck(cfg, verbose=True):
-    """P0 运行时自检：
-      - numpy / yaml / requests 可导入
-      - librknn_api.so 可被 ctypes 加载（RKNN 1.x）
-      - model 路径存在（若配置）
-    返回 (ok:bool, lines:[str])
-    """
+def detector_cfg(cfg):
+    """归一化 detector 段为带默认值的 dict。"""
+    d = dict(cfg)
+    d.setdefault("model", None)
+    d.setdefault("input_width", 640)
+    d.setdefault("input_height", 480)
+    d.setdefault("conf_threshold", 0.5)
+    d.setdefault("conf_threshold_nir", 0.45)
+    d.setdefault("poll_interval_ms", 250)
+    d.setdefault("iou_threshold", 0.45)
+    d.setdefault("max_det", 30)
+    npu = d.get("npu", {}) or {}
+    d["rpath"] = npu.get("rpath", "/usr/lib")
+    return d
+
+
+# ----------------------------------------------------------------------------
+# 推理核心
+# ----------------------------------------------------------------------------
+class Detector(object):
+    """RKNN + YOLOv5 person 解码封装。一帧进（NHWC uint8），person 框出（录像分辨率）。"""
+
+    def __init__(self, model, rpath=None, conf_thres=0.5, iou_thres=0.45, max_det=30):
+        import rknn_bind
+        self.rknn_bind = rknn_bind
+        self.rk = rknn_bind.RKNN(model, rpath=rpath)
+        self.conf_thres = conf_thres
+        self.iou_thres = iou_thres
+        self.max_det = max_det
+        self.in_w = int(self.rk.in_attr.dims[0])   # dims 顺序 [W,H,C,N]
+        self.in_h = int(self.rk.in_attr.dims[1])
+        self._import_decode()
+
+    def _import_decode(self):
+        try:
+            import decode_yolo as dy
+        except ImportError:
+            sys.path.insert(0, HERE)
+            import decode_yolo as dy
+        self.dy = dy
+
+    def sdk(self):
+        api, drv = self.rk.sdk_version()
+        return api, drv, self.rk.list_devices()
+
+    def infer(self, img_nhwc_uint8):
+        """img_nhwc_uint8: (H,W,3) uint8 NHWC。
+        返回 (boxes_xyxy_video 列表, run_us)。boxes 在 (in_w,in_h) 检测分辨率。"""
+        raws, run_us = self.rk.infer(img_nhwc_uint8)
+        reshaped = [self._reshape(r, self.rk.out_attrs[i])
+                    for i, r in enumerate(raws)]
+        boxes = self.dy.decode_person(reshaped, self.in_w, self.in_h,
+                                      conf_thres=self.conf_thres,
+                                      iou_thres=self.iou_thres,
+                                      max_det=self.max_det)
+        return boxes, run_us
+
+    def _reshape(self, flat, attr):
+        """RKNN 输出 dims=[W,H,C,N]，物理内存 NCHW 连续 -> (N,C,H,W)=(1,255,gy,gx)。"""
+        w, h, c, n = int(attr.dims[0]), int(attr.dims[1]), int(attr.dims[2]), int(attr.dims[3])
+        import numpy as np
+        return np.asarray(flat, dtype="float32").reshape(n, c, h, w)
+
+    def to_video(self, boxes, dst_w, dst_h):
+        return self.dy.boxes_to_video(boxes, self.in_w, self.in_h, dst_w, dst_h)
+
+    def release(self):
+        self.rk.release()
+
+    def __del__(self):
+        try:
+            self.release()
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------------
+# 帧源（P2：静态 .npz）
+# ----------------------------------------------------------------------------
+def load_npz(path):
+    """读 .npz -> (frames (N,H,W,3) uint8, names list, meta dict)。"""
+    import numpy as np
+    z = np.load(path)
+    frames = z["frames"]
+    if "names" in z:
+        names = list(z["names"])
+    else:
+        names = ["f%02d" % i for i in range(len(frames))]
+    meta = {}
+    for k in z.files:
+        if k not in ("frames", "names") and z[k].ndim == 0:
+            meta[k] = z[k].item()
+    return frames, names, meta
+
+
+def guess_cam(path, meta):
+    """帧源所属相机（决定 conf 阈值）：meta['cam'] 优先，否则按文件名。"""
+    if meta.get("cam"):
+        return meta["cam"]
+    base = os.path.basename(path).lower()
+    if "nir" in base:
+        return "nir"
+    if "rgb" in base:
+        return "rgb"
+    return "rgb"  # person 对照集按 RGB 域阈值
+
+
+# ----------------------------------------------------------------------------
+# 自检
+# ----------------------------------------------------------------------------
+def selfcheck(cfgd, frame_path=None):
+    """模型加载 + 1 帧真实推理 + perf 输出。返回 (ok, lines)。"""
     lines = []
     ok = True
-
     try:
-        import numpy as _np
-        lines.append("numpy %s" % _np.__version__)
+        import numpy as np
+        lines.append("numpy %s" % np.__version__)
     except Exception as e:
+        return False, ["numpy MISSING: %s" % e]
+
+    if not cfgd["model"] or not os.path.exists(cfgd["model"]):
+        return False, lines + ["model MISSING: %s" % cfgd["model"]]
+
+    det = Detector(cfgd["model"], rpath=cfgd["rpath"])
+    api, drv, devs = det.sdk()
+    lines.append("rknn api=%s drv=%s" % (api, drv))
+    lines.append("devices=%s" % devs)
+    lines.append("model in=%dx%d (NCHW uint8)" % (det.in_w, det.in_h))
+
+    # 取 1 帧做真实推理（无帧源则零输入仅验链路 + perf）
+    import numpy as np
+    if frame_path and os.path.exists(frame_path):
+        frames, names, _ = load_npz(frame_path)
+        img = frames[0]
+        src = os.path.basename(frame_path) + " " + names[0]
+    else:
+        img = np.zeros((det.in_h, det.in_w, 3), dtype="uint8")
+        src = "<zero input>"
+    t0 = time.time()
+    boxes, run_us = det.infer(img)
+    wall = (time.time() - t0) * 1000.0
+    lines.append("infer 1 frame [%s]: npu_run=%.1fms wall=%.1fms persons=%d"
+                 % (src, run_us / 1000.0, wall, len(boxes)))
+    for b in det.to_video(boxes, 1024, 768)[:5]:
+        lines.append("  box 1024x768 (%d,%d %dx%d conf=%.3f)"
+                     % (int(b[0]), int(b[1]), int(b[2]), int(b[3]), b[4]))
+    det.release()
+    if not devs:
         ok = False
-        lines.append("numpy MISSING: %s" % e)
-
-    try:
-        import ctypes
-        cand = cfg.get("npu", {}).get("rpath", "/usr/lib")
-        lib = ctypes.CDLL("librknn_api.so")
-        if hasattr(lib, "rknn_find_devices"):
-            lines.append("librknn_api.so loaded (rknn_find_devices present)")
-        else:
-            ok = False
-            lines.append("librknn_api.so: rknn_find_devices missing")
-    except OSError as e:
-        ok = False
-        lines.append("librknn_api.so NOT loadable: %s (LD_LIBRARY_PATH=%s)" % (e, cand))
-
-    model = cfg.get("model")
-    if model:
-        if os.path.exists(model):
-            lines.append("model present: %s" % model)
-        else:
-            # P0 阶段模型尚未转换，不算致命，但标记
-            lines.append("model MISSING (P2 生成): %s" % model)
-
+        lines.append("WARNING: no NPU device reported")
     return ok, lines
+
+
+# ----------------------------------------------------------------------------
+# 主流程：静态帧检出 + 性能
+# ----------------------------------------------------------------------------
+def run_frames(det, npz_paths, dst_w, dst_h, cfgd):
+    """对每个 .npz 帧源跑检出，逐帧打印并汇总。返回汇总 dict。"""
+    import numpy as np
+    summary = {}
+    for path in npz_paths:
+        frames, names, meta = load_npz(path)
+        cam = guess_cam(path, meta)
+        conf = cfgd["conf_threshold_nir"] if cam == "nir" else cfgd["conf_threshold"]
+        det.conf_thres = conf
+        # 预热（避免首帧 PCIe/驱动初始化拖累均值）
+        det.infer(frames[0])
+        run_ms = []
+        n_det = 0
+        per = []
+        for i in range(len(frames)):
+            t0 = time.time()
+            boxes, run_us = det.infer(frames[i])
+            wall = (time.time() - t0) * 1000.0
+            vboxes = det.to_video(boxes, dst_w, dst_h)
+            run_ms.append(run_us / 1000.0)
+            if boxes:
+                n_det += 1
+            per.append({"name": names[i], "npu_ms": run_us / 1000.0, "wall_ms": wall,
+                        "n": len(boxes), "boxes": [tuple(int(round(v)) if j < 4 else round(v, 3)
+                                                     for j, v in enumerate(b)) for b in vboxes]})
+            top = ""
+            if vboxes:
+                b = vboxes[0]
+                top = "(%d,%d %dx%d %.2f)" % (int(b[0]), int(b[1]), int(b[2]), int(b[3]), b[4])
+            print("  %-22s npu=%.1fms wall=%.1fms n=%d %s"
+                  % (names[i], run_us / 1000.0, wall, len(boxes), top))
+        a = np.array(run_ms)
+        fps = 1000.0 / a.mean() if a.mean() > 0 else 0.0
+        summary[path] = {
+            "cam": cam, "conf": conf, "n_frames": len(frames), "n_det_frames": n_det,
+            "npu_ms_mean": float(a.mean()), "npu_ms_p95": float(np.percentile(a, 95)),
+            "fps": float(fps), "per_frame": per,
+        }
+        print("  [%s/%s] NPU run mean=%.2fms p95=%.2fms -> %.2f fps | person frames %d/%d (conf>=%.2f)"
+              % (os.path.basename(path), cam, a.mean(), np.percentile(a, 95), fps,
+                 n_det, len(frames), conf))
+    return summary
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="petrel-detector (RKNN/NPU person detector)")
     ap.add_argument("--config", default=None, help="config.local.yaml 路径")
-    ap.add_argument("--selfcheck", action="store_true", help="仅做依赖/运行时自检后退出")
+    ap.add_argument("--model", default=None, help="覆盖 config 的 .rknn 路径")
+    ap.add_argument("--frames", nargs="*", default=None,
+                    help="静态 .npz 帧源（可多个）；缺省用 config frames")
+    ap.add_argument("--selfcheck", action="store_true",
+                    help="模型加载 + 1 帧推理 + perf 后退出")
+    ap.add_argument("--stats", action="store_true",
+                    help="运行后打印 e2e 性能汇总（默认已打印逐帧）")
     args = ap.parse_args(argv)
 
-    cfg = load_config(args.config)
+    cfgd = detector_cfg(load_config(args.config))
+    if args.model:
+        cfgd["model"] = args.model
 
-    print("petrel-detector: ready (P0 skeleton)")
-    print("  backend : RKNN 1.x on RK1808 NPU (PCIe) via librknn_api.so")
-    print("  model   : %s" % cfg.get("model", "(unset)"))
-    print("  input   : %sx%s NV12 no-letterbox -> map x1.6,x1.6 -> 1024x768" %
-          (cfg.get("input_width", 640), cfg.get("input_height", 480)))
+    print("petrel-detector: ready (P2)")
+    print("  backend : RKNN 1.x on RK1808 NPU (PCIe) via librknn_api.so [ctypes]")
+    print("  model   : %s" % cfgd["model"])
+    print("  input   : %sx%s uint8 NHWC (no-letterbox) -> x%.2f map -> 1024x768"
+          % (cfgd["input_width"], cfgd["input_height"], 1024.0 / cfgd["input_width"]))
 
-    ok, lines = selfcheck(cfg)
-    for l in lines:
-        print("  selfcheck: %s" % l)
+    if not cfgd["model"] or not os.path.exists(cfgd["model"]):
+        print("  ERROR: model not found: %s" % cfgd["model"])
+        return 2
+
+    frames = args.frames if args.frames else (cfgd.get("frames") or [])
 
     if args.selfcheck:
+        ok, lines = selfcheck(cfgd, frame_path=frames[0] if frames else None)
+        for l in lines:
+            print("  selfcheck: %s" % l)
         print("SELFCHK_OK" if ok else "SELFCHK_DEGRADED")
         return 0 if ok else 1
 
-    # P2：在此建立两路 PipeClient 轮询 + rknn_yolo 推理 + set_boxes + 上抛 ctrl
-    print("petrel-detector: P0 skeleton — no inference loop (P2 pending).")
+    if not frames:
+        print("  ERROR: no frame source. Pass --frames <npz ...> or set detector.frames.")
+        return 2
+
+    det = Detector(cfgd["model"], rpath=cfgd["rpath"],
+                   conf_thres=cfgd["conf_threshold"],
+                   iou_thres=cfgd["iou_threshold"], max_det=cfgd["max_det"])
+    try:
+        print("== running %d frame source(s) ==" % len(frames))
+        summary = run_frames(det, frames, 1024, 768, cfgd)
+    finally:
+        det.release()
+
+    if args.stats:
+        print("\n== e2e stats ==")
+        for path, s in summary.items():
+            print("  %s cam=%s fps=%.2f npu_mean=%.2fms p95=%.2fms det_frames=%d/%d"
+                  % (os.path.basename(path), s["cam"], s["fps"], s["npu_ms_mean"],
+                     s["npu_ms_p95"], s["n_det_frames"], s["n_frames"]))
     return 0
 
 
