@@ -55,10 +55,27 @@ detector:
   input_height: 480
   target_classes: [person]              # V1 仅 person
   conf_threshold: 0.5
-  conf_threshold_nir: 0.45              # NIR 场景可单独调（P2 实测后定）。
-                                        # P4 实测：0.45 下空房间右缘灯/三脚架持续误检
-                                        # ~45x174 薄框 → 事件抖动。建议上调 0.5+ 或加最小
-                                        # 框面积/时间维一致性过滤（见 docs/P4_ACCEPTANCE.md §4.1）
+  conf_threshold_nir: 0.45              # P5 标定结论（2026-12-06，120 帧 NIR 实况 sweep +
+                                        # 3min 空房间 live 验证）：右缘灯/三脚架 FP 的
+                                        # conf[0.29,0.67] / area[6.5k,10.1k] / wh[0.23,0.40]
+                                        # 与真实人物**全部重叠**——单特征阈值无法分离
+                                        # （曾按 area=9000/min_wh=0.30 调参，空房间仍 10
+                                        # 次误触发，已证伪）。维持 0.45 保召回，误检由
+                                        # box_filter.zones 空间排除区消除。详见 P5_ACCEPTANCE
+  box_filter:
+    # 误检过滤。zones=排除区列表 [[x1,y1,x2,y2]]（视频分辨率坐标）：框**中心**
+    # 落入任一区即丢弃。实测 FP 中心聚在右下角 (x∈[611,619], y∈[388,398])，
+    # 55/55 落入、37 个人物框 0/37 落入 → [590,360,640,480] 为标定排除区
+    # （覆盖 FP 中心 + ~20px 安全边距，上界到帧边）。
+    # 若现场换位置/多路复用，按相机在 <cam> 子段覆写 zones。
+    zones: []                             # 全相机默认无排除区（RGB 无此 FP）
+    min_area: 0                           # 可选次级过滤（0=关）：最小框面积
+    min_wh: 0                             # 可选：最小 w/h 宽高比
+    max_wh: 0                             # 可选：最大 w/h 宽高比
+    nir:
+      zones:
+        - [590, 360, 640, 480]
+
   poll_interval_ms: 250                 # 检测器拉帧间隔（2–5 fps 自节流）
   npu:
     transfer_proxy_socket: /dev/socket/ntb   # npu_transfer_proxy（firefly 驱动包提供）
@@ -76,31 +93,32 @@ event:
   jitter_tolerance_sec: 1.5             # 短抖动不结束事件
   min_event_sec: 3                      # 最短事件时长（防抖触发）
 
+# NAS 连接参数（ip/smb_share/smb_path/smb_username/smb_password）在
+# credentials.local.yaml 的 nas 段（600 权限，不入库，PRD §14.13）；
+# 此处只放运行参数。petrel-ctrl 启动时自动合并（已有值优先）。
 nas:
   enabled: true
-  host: 192.168.0.110
-  port: 445
-  share: petrel
-  remote_dir: /
-  credentials_file: /opt/petrel/credentials.yaml   # 本机文件，不入 git
-  queue_db: /opt/petrel/data/state/nas_queue.db
-  verify:
-    size: true
-    sha256: true
-  retry:
-    max_attempts: 8
-    base_delay_sec: 5
-    max_delay_sec: 600
-    jitter: true
-    backoff_factor: 2
-  delete_local_after_sync: true         # 仅校验通过（SYNCED）后删本地
+  target_dir: petrel                    # 远端基目录下录像存放子目录
+
+ctrl:
+  db: /opt/petrel/data/state/sync_queue.db    # SQLite 同步队列（重启恢复依据）
+  poll_sec: 5                           # 扫描/调度周期
+  retry_base_sec: 10                    # 指数退避基数（10s 起 2x，上限 300s）
+  retry_max_sec: 300
+  backlog_alert: 3                      # 待同步积压达到此数告警
+  storage_warn_gb: 1.0                  # 录像盘剩余低于此值告警
+  storage_used_pct: 90
+  verify_readback: true                 # SHA-256 远端回读校验（铁律：校验通过前不删本地）
+  local_retention: delete               # delete=SYNCED 后删本地 | keep=保留
 
 ntfy:
   enabled: true
   url: https://ntfy.sh
   topic: petrel
   # token 放 credentials.local 文件（ntfy.token），不入 git
-  dedup_window_sec: 60                  # 同 cam 同类告警去重窗口
-  min_interval_sec: 30                  # 同 cam 最短告警间隔（限频）
-  max_retries: 3
-  include: [event_start, event_end, ntu_offline, low_storage, sync_backlog]
+  dedup_window_sec: 60                  # 同 cam 同类告警去重窗口（事件级）
+  min_interval_sec: 30                  # 同 topic 最短告警间隔（限频）
+  max_retries: 3                        # 单次发送有限重试（0.5s/1.0s 退避）
+  # 告警类型：event_start / event_end（detector 发）、
+  # nas_offline / nas_recovered / low_storage / sync_backlog（ctrl 发）。
+  # ntfy 不可用只记日志，绝不影响采集/检测/录像（PRD §10）。

@@ -1,101 +1,551 @@
 # -*- coding: utf-8 -*-
-"""
-petrel-ctrl — 事件控制器（P0 骨架）
+"""petrel-ctrl — NAS SMB 同步服务 + 存储监控 + 系统 ntfy（PRD §6.3/§6.4/§7.1）。
 
-职责（P4–P7 逐步实现）：
-  1. 人员事件状态机：IDLE -> RECORDING -> WAITING_FOR_CLEAR -> FINALIZING
-     （no-person timeout 可配，默认 15s；检测抖动由 pipe 侧 box TTL 承载）
-  2. 录像生命周期：经 UDS 调 pipe 的 START_REC/STOP_REC；
-     目录 recordings/<cam>/<YYYY-MM-DD>/<cam>_<eventid>_<startUTC>.mp4；元数据 JSON 伴随
-  3. 本地存储管理：容量监控 + 低空间告警（未 SYNCED 文件不删）
-  4. NAS 同步：SQLite 队列 PENDING->UPLOADING->VERIFYING->SYNCED（失败 RETRY 指数退避）
-     事务式 SMB 上传：临时名 .<name>.part -> size 比对 -> SHA-256 远端回读 -> 原子 rename
-     -> 写库 SYNCED -> 删本地。崩溃恢复：重启时对账远端正式文件
-     （存在且 size+sha 一致 -> 直接 SYNCED；不一致 -> 清 .part 重传）。
-  5. ntfy 告警：事件级去重 + 限频；系统类（detector/NPU 离线、低空间、同步积压）；
-     失败仅记录，绝不影响采集/录像。
+单一职责（每相机 detector 管事件/录像；本进程管"录像->NAS"与系统告警）：
+  1. 扫描 recordings 目录里**封装完成**的 .mp4（*.incomplete/.pid 忽略），
+     入持久化队列（SQLite，重启不丢）。
+  2. 按固定流水线同步（PRD §6.3 顺序）：
+     上传 .part -> ls 验 size -> get 回读验 SHA-256 -> rename 正式名 ->
+     确认远端存在 -> **删本地** -> 记 SYNCED。
+     铁律：远端正式文件验证通过前，绝不删本地（PRD 禁止项）。
+  3. 崩溃恢复：启动时把 UPLOADING/VERIFYING 的悬挂任务对账
+     （远端正式 OK 则补 SYNCED 删本地；只有 .part 则删 .part 重传）。
+  4. NAS 不可用：保留本地+任务，指数退避（10s 起 2x 上限 300s），
+     恢复自动续传；不重复上传（rename 前 .part 重传即幂等覆盖）。
+  5. 存储监控：录像盘低空间 ntfy 告警（dedup 1h）。
+  6. 系统 ntfy：nas_offline / nas_recovered / low_storage / sync_backlog。
 
-本文件当前为 P0 骨架：依赖自检 + 参数解析 + 就绪横幅 + 状态机常量固化。
+凭据：credentials.local.yaml（nas 段）→ /run/petrel/nas_auth.txt（600）。
+Python 3.6 兼容，仅标准库 + common/ + 同目录 smb_sync.py。
 """
 from __future__ import print_function
 import argparse
+import glob
+import hashlib
 import os
+import signal
+import sqlite3
 import sys
+import time
+from datetime import datetime
 
-# 事件状态机（四态，P4 实现迁移逻辑；此处为单一事实源）
-ST_IDLE = "IDLE"
-ST_RECORDING = "RECORDING"
-ST_WAITING_FOR_CLEAR = "WAITING_FOR_CLEAR"
-ST_FINALIZING = "FINALIZING"
-STATES = (ST_IDLE, ST_RECORDING, ST_WAITING_FOR_CLEAR, ST_FINALIZING)
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, "..", ".."))
+_COMMON = os.path.join(_ROOT, "src", "common")
+for _p in (_ROOT, _HERE, _COMMON,
+           os.path.join(_ROOT, "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-# NAS 同步队列状态（D8 崩溃可恢复状态机，单一事实源）
+import yaml  # noqa: E402
+from ntfy_client import NtfyNotifier  # noqa: E402
+from smb_sync import SmbClient  # noqa: E402
+
+# ---------------------------------------------------------------- 队列状态
 SQ_PENDING = "PENDING"
 SQ_UPLOADING = "UPLOADING"
 SQ_VERIFYING = "VERIFYING"
 SQ_SYNCED = "SYNCED"
 SQ_RETRY = "RETRY"
-SYNC_STATES = (SQ_PENDING, SQ_UPLOADING, SQ_VERIFYING, SQ_SYNCED, SQ_RETRY)
+_ACTIVE = (SQ_PENDING, SQ_UPLOADING, SQ_VERIFYING, SQ_RETRY)
+
+# ---------------------------------------------------------------- 默认值
+DEFAULTS = {
+    "recording": {"dir": "/tmp/petrel-build/recs",
+                  "formats": ["mp4"]},
+    "nas": {"enabled": True, "ip": "", "smb_share": "", "smb_path": "",
+            "target_dir": "petrel"},
+    "ctrl": {"db": "/tmp/petrel-build/ctrl/sync_queue.db",
+             "poll_sec": 5,
+             "retry_base_sec": 10, "retry_max_sec": 300,
+             "backlog_alert": 3,
+             "storage_warn_gb": 1.0,   # 剩余低于此值告警
+             "storage_used_pct": 90,   # 或 使用率高于此值告警
+             "verify_readback": True,  # SHA 回读验证（默认开；可关=只验 size）
+             "local_retention": "delete"},   # delete | keep
+    "ntfy": {"enabled": False, "url": "", "topic": "",
+             "dedup_window_sec": 300, "min_interval_sec": 30,
+             "max_retries": 2},
+}
 
 
 def load_config(path):
-    if not path or not os.path.exists(path):
-        return {}
-    import yaml
-    with open(path) as f:
-        return yaml.safe_load(f) or {}
-
-
-def selfcheck(cfg, verbose=True):
-    """P0 运行时自检：依赖可导入 + 目录可写 + SQLite 可用。"""
-    lines, ok = [], True
-    for mod in ("yaml", "requests", "sqlite3", "hashlib"):
+    """与 detector 同款两层 YAML 子集解析 + 默认值合并。"""
+    cfg = {}
+    if path and os.path.exists(path):
         try:
-            __import__(mod)
-            lines.append("import %s OK" % mod)
+            with open(path) as f:
+                data = yaml.safe_load(f) or {}
+            if isinstance(data, dict):
+                cfg = data
         except Exception as e:
-            ok = False
-            lines.append("import %s FAILED: %s" % (mod, e))
+            print("[cfg] WARN: %s 解析失败(%r)，用默认值" % (path, e))
+    for sec, kvs in DEFAULTS.items():
+        s = cfg.get(sec) or {}
+        for k, v in kvs.items():
+            if k not in s:
+                s[k] = v
+        cfg[sec] = s
+    return cfg
 
-    base = cfg.get("base_dir", "/opt/petrel/data")
-    recdir = os.path.join(base, "recordings")
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _now():
+    return int(time.time())
+
+
+# ================================================================ 同步队列
+class SyncQueue(object):
+    """SQLite 持久化队列。每状态变更即 commit（进程崩溃不丢状态）。"""
+
+    def __init__(self, db_path, log):
+        self.log = log
+        d = os.path.dirname(db_path)
+        if d and not os.path.isdir(d):
+            os.makedirs(d)
+        self.db = sqlite3.connect(db_path)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS sync_tasks("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " cam TEXT, local_path TEXT UNIQUE,"
+            " remote_path TEXT, event_id TEXT,"
+            " size INTEGER, sha256 TEXT,"
+            " state TEXT, attempts INTEGER DEFAULT 0,"
+            " next_retry_at INTEGER DEFAULT 0,"
+            " error TEXT DEFAULT '',"
+            " created_at INTEGER, updated_at INTEGER)")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS ix_state ON sync_tasks(state)")
+        self.db.commit()
+
+    def add(self, cam, local_path, remote_path, event_id, size, sha256):
+        if not self.get_by_local(local_path):
+            self.db.execute(
+                "INSERT INTO sync_tasks(cam,local_path,remote_path,event_id,"
+                " size,sha256,state,attempts,next_retry_at,error,created_at,"
+                " updated_at) VALUES(?,?,?,?,?,?,?,0,0,'',?,?)",
+                (cam, local_path, remote_path, event_id, size, sha256,
+                 SQ_PENDING, _now(), _now()))
+            self.db.commit()
+
+    def get_by_local(self, local_path):
+        c = self.db.execute(
+            "SELECT * FROM sync_tasks WHERE local_path=?", (local_path,))
+        r = c.fetchone()
+        return dict(zip([d[0] for d in c.description], r)) if r else None
+
+    def take_next(self):
+        c = self.db.execute(
+            "SELECT * FROM sync_tasks WHERE state IN (?,?,?) "
+            " AND next_retry_at<=? ORDER BY id LIMIT 1",
+            (SQ_PENDING, SQ_RETRY, SQ_UPLOADING, _now()))
+        r = c.fetchone()
+        if not r:
+            return None
+        return dict(zip([d[0] for d in c.description], r))
+
+    def set_state(self, tid, state, error="", next_retry_at=0):
+        self.db.execute(
+            "UPDATE sync_tasks SET state=?, error=?, next_retry_at=?, "
+            "updated_at=?, attempts=attempts+1 WHERE id=?",
+            (state, error, next_retry_at, _now(), tid))
+        self.db.commit()
+
+    def clear_retry(self, tid):
+        self.db.execute(
+            "UPDATE sync_tasks SET next_retry_at=0, error='' WHERE id=?",
+            (tid,))
+        self.db.commit()
+
+    def count_state(self, states):
+        q = "SELECT COUNT(*) FROM sync_tasks WHERE state IN (%s)" % (
+            ",".join("?" * len(states)),)
+        return self.db.execute(q, states).fetchone()[0]
+
+    def pending_count(self):
+        return self.count_state((SQ_PENDING, SQ_RETRY, SQ_UPLOADING,
+                                 SQ_VERIFYING))
+
+    def stuck_tasks(self):
+        c = self.db.execute(
+            "SELECT * FROM sync_tasks WHERE state IN (?,?)",
+            (SQ_UPLOADING, SQ_VERIFYING))
+        return [dict(zip([d[0] for d in c.description], r))
+                for r in c.fetchall()]
+
+
+# ================================================================ 同步服务
+class SyncService(object):
+    def __init__(self, cfg, creds, log, notifier):
+        self.cfg = cfg
+        self.nas = cfg["nas"]
+        self.ctrl = cfg["ctrl"]
+        self.rec_dir = os.path.expanduser(cfg["recording"]["dir"])
+        self.log = log
+        self.ntfy = notifier
+        self.smb = SmbClient(self.nas["ip"], self.nas["smb_share"],
+                             creds.get("smb_username", ""),
+                             creds.get("smb_password", ""),
+                             rdir=self.nas.get("smb_path", ""), log=log)
+        self.nas_ok = False
+        self.nas_down_since = 0
+        self.q = SyncQueue(os.path.expanduser(self.ctrl["db"]), log)
+
+    # ---------- NAS 连接
+    def _connect_nas(self):
+        if self.nas_ok:
+            return True
+        ok, detail = self.smb.connect()
+        if ok:
+            if self.nas_down_since:
+                self.ntfy.system("nas_recovered",
+                                 "NAS 已恢复（断连 %ds）"
+                                 % int(time.time() - self.nas_down_since),
+                                 priority=3)
+            self.nas_down_since = 0
+            self.nas_ok = True
+            self.log("NAS 已连接 %s/%s" % (self.nas["ip"],
+                                           self.nas["smb_share"]))
+        else:
+            if not self.nas_down_since:
+                self.nas_down_since = time.time()
+                self.ntfy.system("nas_offline",
+                                 "NAS 不可用: %s" % detail, priority=4)
+            self.nas_ok = False
+        return self.nas_ok
+
+    # ---------- 扫描
+    def scan(self):
+        """封装完成的 .mp4 入队（忽略 .incomplete/.pid/0 字节）。"""
+        added = 0
+        if not os.path.isdir(self.rec_dir):
+            return added
+        for pat in ("*.mp4",):
+            for f in glob.glob(os.path.join(self.rec_dir, "*", "*", pat)):
+                base = os.path.basename(f)
+                if base.endswith(".incomplete") or base.endswith(".pid"):
+                    continue
+                if os.path.getsize(f) == 0:
+                    continue
+                if self.q.get_by_local(f):
+                    continue
+                cam = os.path.basename(os.path.dirname(os.path.dirname(f)))
+                try:
+                    sha = _sha256_file(f)
+                except Exception as e:
+                    self.log("scan 跳过 %s: %r" % (f, e))
+                    continue
+                remote = "%s/%s/%s/%s" % (
+                    self.nas.get("target_dir", "petrel"), cam,
+                    os.path.basename(os.path.dirname(f)), base)
+                event_id = os.path.basename(f).rsplit("_", 1)[0]
+                self.q.add(cam, f, remote, event_id, os.path.getsize(f), sha)
+                added += 1
+                self.log("入队 %s (%d B)" % (base, os.path.getsize(f)))
+        return added
+
+    # ---------- 崩溃恢复
+    def recover(self):
+        """启动对账：UPLOADING/VERIFYING 悬挂任务按远端实况收敛。
+        铁律：本地删除只发生在 _finish（远端正式文件验证通过之后）。
+        NAS 不可达时只重置状态，由 tick 退避重试（不删任何本地文件）。"""
+        for t in self.q.stuck_tasks():
+            self.log("恢复悬挂任务 id=%s state=%s %s"
+                     % (t["id"], t["state"], t["local_path"]))
+            if not os.path.exists(t["local_path"]):
+                # 本地已不在：远端正式 OK 则补 SYNCED，否则 RETRY 等人工/重扫
+                st, _ = self.smb.stat(t["remote_path"]) if self.nas_ok \
+                    else (None, "")
+                if st and st[0] is not None and st[0][0] == t["size"]:
+                    self.q.set_state(t["id"], SQ_SYNCED)
+                else:
+                    self.q.set_state(t["id"], SQ_RETRY,
+                                     error="local missing after crash")
+                continue
+            if not self.nas_ok:
+                self.q.set_state(t["id"], SQ_PENDING,
+                                 error="recover: nas offline, retry via tick")
+                continue
+            # 对账远端：正式文件已存在且 size 一致
+            final, _ = self.smb.stat(t["remote_path"])
+            if final and final[0] is not None and final[0][0] == t["size"]:
+                if not self.ctrl["verify_readback"]:
+                    self._finish(t, verified=True)   # 铁律路径内删本地
+                    continue
+            # 只有 .part（崩溃于上传/校验中）：删除重传（put 幂等覆盖）
+            part, _ = self.smb.stat(t["remote_path"] + ".part")
+            if part and part[0] is not None:
+                self.smb.delete(t["remote_path"] + ".part")
+                self.log("已删远端 .part，重传 %s" % t["local_path"])
+            self.q.set_state(t["id"], SQ_PENDING, error="crash recovery")
+
+    # ---------- 单任务流水线
+    def _finish(self, t, verified):
+        """远端已验证通过 -> SYNCED + 删本地（铁律满足）。"""
+        self.q.set_state(t["id"], SQ_SYNCED)
+        if self.ctrl["local_retention"] == "delete":
+            try:
+                os.remove(t["local_path"])
+                self.log("SYNCED 已删本地 %s" % t["local_path"])
+            except OSError as e:
+                self.log("WARN 删本地失败 %s: %r" % (t["local_path"], e))
+        else:
+            self.log("SYNCED (keep) %s" % t["local_path"])
+
+    def _process(self, t):
+        """跑一个任务；返回 True=有进展（SYNCED/进入退避）。"""
+        if t["state"] in (SQ_PENDING, SQ_RETRY):
+            if not os.path.exists(t["local_path"]):
+                self.q.set_state(t["id"], SQ_RETRY,
+                                 error="local file missing")
+                return True
+            # 重算本地 sha（防文件被改动/损坏）
+            try:
+                sha = _sha256_file(t["local_path"])
+                if sha != t["sha256"]:
+                    self.log("本地文件已变化，重算 sha %s" % t["local_path"])
+                    t["sha256"] = sha
+                    t["size"] = os.path.getsize(t["local_path"])
+            except Exception as e:
+                self._backoff(t, "local read: %r" % e)
+                return True
+            self.q.set_state(t["id"], SQ_UPLOADING)
+            self.log("上传 %s (%d B)" % (t["remote_path"], t["size"]))
+        # ---- UPLOADING: put .part
+        part = t["remote_path"] + ".part"
+        ok, detail = self.smb.put(t["local_path"], part)
+        if not ok:
+            self._backoff(t, "put: %s" % detail)
+            return True
+        self.q.set_state(t["id"], SQ_VERIFYING)
+        # ---- VERIFYING: size + sha
+        st, _ = self.smb.stat(part)
+        if not st or st[0] != t["size"]:
+            self._backoff(t, "size mismatch remote=%s" % (st and st[0]))
+            return True
+        if self.ctrl["verify_readback"]:
+            tmp = t["local_path"] + ".readback"
+            ok, detail = self.smb.get(part, tmp)
+            if ok:
+                try:
+                    rsha = _sha256_file(tmp)
+                finally:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                if rsha != t["sha256"]:
+                    self._backoff(t, "sha mismatch")
+                    return True
+            else:
+                self._backoff(t, "readback: %s" % detail)
+                return True
+        # rename .part -> final（同目录，原子）
+        ok, detail = self.smb.rename(part, t["remote_path"])
+        if not ok:
+            self._backoff(t, "rename: %s" % detail)
+            return True
+        # 确认正式文件存在
+        st, _ = self.smb.stat(t["remote_path"])
+        if not st or st[0] != t["size"]:
+            self._backoff(t, "final confirm failed")
+            return True
+        self._finish(t, verified=True)
+        return True
+
+    def _backoff(self, t, error):
+        n = t["attempts"] + 1
+        wait = min(self.ctrl["retry_base_sec"] * (2 ** (n - 1)),
+                   self.ctrl["retry_max_sec"])
+        self.q.set_state(t["id"], SQ_RETRY, error=error,
+                         next_retry_at=_now() + wait)
+        self.log("RETRY id=%s (%s) 下次 %ds 后: %s"
+                 % (t["id"], t["local_path"].rsplit("/", 1)[-1], wait,
+                    error))
+        # 连续失败告警
+        if n in (3, 10, 30):
+            self.ntfy.system(
+                "sync_backlog",
+                "同步失败 x%d: %s (%s)" % (n,
+                                          t["local_path"].rsplit("/", 1)[-1],
+                                          error), priority=4)
+
+    # ---------- 存储监控
+    def check_storage(self):
+        try:
+            st = os.statvfs(self.rec_dir)
+        except Exception:
+            return
+        free_gb = st.f_bavail * st.f_frsize / 1e9
+        used_pct = (st.f_blocks - st.f_bfree) * 100.0 / max(st.f_blocks, 1)
+        if free_gb < self.ctrl["storage_warn_gb"] or \
+                used_pct > self.ctrl["storage_used_pct"]:
+            self.ntfy.system(
+                "low_storage",
+                "录像盘空间不足: 剩余 %.2f GB (使用率 %.0f%%)"
+                % (free_gb, used_pct), priority=4)
+
+    # ---------- 主循环一步
+    def tick(self):
+        if not self.nas.get("enabled", True):
+            return
+        self.check_storage()
+        self.scan()
+        if not self._connect_nas():
+            return
+        # 积压告警
+        pc = self.q.pending_count()
+        if pc >= self.ctrl["backlog_alert"]:
+            self.ntfy.system("sync_backlog", "同步积压 %d 个文件" % pc,
+                             priority=4)
+        t = self.q.take_next()
+        if t:
+            self._process(t)
+
+
+# ================================================================ selfcheck
+def selfcheck(cfg, creds):
+    fails = []
+
+    def chk(name, fn):
+        try:
+            fn()
+            print("  [OK] %s" % name)
+        except Exception as e:
+            fails.append(name)
+            print("  [FAIL] %s: %r" % (name, e))
+
+    def c1():
+        import sqlite3  # noqa: F401
+    def c2():
+        import smb_sync  # noqa: F401
+    def c3():
+        import ntfy_client  # noqa: F401
+    def c4():
+        assert os.path.isdir(os.path.expanduser(cfg["recording"]["dir"])), \
+            "recordings dir missing"
+    def c5():
+        nsec = creds.get("nas") or {}
+        assert nsec.get("smb_username") and nsec.get("smb_password"), \
+            "nas credentials missing in credentials.local.yaml (nas 段)"
+    def c6():
+        # cfg 在 main() 里已与凭据文件合并（ip/smb_share 来自 credentials.local）
+        assert cfg["nas"].get("ip") and cfg["nas"].get("smb_share"), \
+            "nas.ip/smb_share not configured (credentials.local.yaml nas 段?)"
+    print("petrel-ctrl selfcheck:")
+    chk("sqlite3", c1)
+    chk("import smb_sync", c2)
+    chk("import ntfy_client", c3)
+    chk("recordings dir", c4)
+    chk("nas credentials", c5)
+    chk("nas config", c6)
+    print("\nSELFRESULT: %s" % ("FAIL(%d)" % len(fails) if fails else "PASS"))
+    return 0 if not fails else 1
+
+
+def _make_notifier(cfg):
+    from cred import load_credentials
+    paths = [os.environ.get("PETREL_CRED_FILE"),
+             os.path.join(_ROOT, "credentials.local.yaml"),
+             "/tmp/petrel-build/credentials.local.yaml"]
+    creds = {}
+    for p in paths:
+        if p and os.path.exists(p):
+            creds = load_credentials(p)
+            break
+    nt = cfg["ntfy"]
+    n = NtfyNotifier(url=nt.get("url", ""), topic=nt.get("topic", ""),
+                     token=(creds.get("ntfy") or {}).get("token", ""),
+                     max_retries=nt.get("max_retries", 2),
+                     enabled=bool(nt.get("enabled", False)))
+    return n, creds
+
+
+def acquire_singleton_lock(lock_path):
+    """单实例锁（fcntl.flock 非阻塞）。防两个 ctrl 共享同一队列 DB 互相干扰
+    （2026-12-07 崩溃测试实测踩坑：多个 stray 实例交叉恢复同一队列 + 孤儿
+    smbclient 上传干扰，导致验证污染）。fd 存活到进程退出（kill -9 也会由
+    内核自动释放 flock）。已被占用返回 None。"""
+    import fcntl
+    d = os.path.dirname(lock_path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        os.makedirs(recdir, exist_ok=True)
-        lines.append("recordings dir OK: %s" % recdir)
-    except Exception as e:
-        ok = False
-        lines.append("recordings dir FAILED: %s" % e)
-    return ok, lines
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, str(os.getpid()).encode("ascii"))
+    return fd
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description="petrel-ctrl (event controller)")
-    ap.add_argument("--config", default=None)
+def main(argv):
+    ap = argparse.ArgumentParser(description="petrel-ctrl: NAS sync service")
+    ap.add_argument("--config", default=os.path.join(
+        _ROOT, "config", "config.example.yaml"))
+    ap.add_argument("--once", action="store_true", help="只跑一轮（测试）")
     ap.add_argument("--selfcheck", action="store_true")
     args = ap.parse_args(argv)
-
     cfg = load_config(args.config)
 
-    print("petrel-ctrl: ready (P0 skeleton)")
-    print("  event FSM : %s" % " -> ".join(STATES))
-    print("  sync FSM  : %s" % " -> ".join(SYNC_STATES))
-    print("  no-person timeout : %ss" % cfg.get("event", {}).get("no_person_timeout_sec", 15))
-    print("  nas           : %s" % (cfg.get("nas", {}).get("server", "(unset)")) +
-          (" (user %s)" % cfg["nas"].get("username", "?") if cfg.get("nas", {}).get("username") else ""))
-    print("  ntfy          : %s" % cfg.get("ntfy", {}).get("url", "(unset)"))
+    # 凭据合并：NAS 连接参数（ip/share/path/用户名/密码）与 ntfy token 全在
+    # credentials.local.yaml（不入库，PRD §14.13）。凭据只**填充** config 缺省
+    # 字段；config 里显式写的值优先（部署可覆盖/测试可指向别处）。
+    notifier, creds = _make_notifier(cfg)
+    for k in ("ip", "smb_share", "smb_path", "smb_username", "smb_password"):
+        if cfg["nas"].get(k):
+            continue
+        v = (creds.get("nas") or {}).get(k)
+        if v:
+            cfg["nas"][k] = v
+    if not cfg["nas"].get("smb_path"):
+        cfg["nas"]["smb_path"] = "/"
 
-    ok, lines = selfcheck(cfg)
-    for l in lines:
-        print("  selfcheck: %s" % l)
-
+    print("=" * 60)
+    print("PETREL CTRL (NAS sync) - %s"
+          % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    print("  nas: %s  recordings: %s" % (cfg["nas"].get("ip", "?"),
+                                         cfg["recording"]["dir"]))
+    print("=" * 60)
     if args.selfcheck:
-        print("SELFCHK_OK" if ok else "SELFCHK_DEGRADED")
-        return 0 if ok else 1
+        return selfcheck(cfg, creds)
 
-    # P4：在此启动 detector 事件监听 + 状态机 + 同步队列 + ntfy
-    print("petrel-ctrl: P0 skeleton — no state machine running (P4 pending).")
+    # 单实例锁：另一个 ctrl 在跑（持有队列）→ 本实例退出 0（不抢队列、
+    # 不重启循环）；锁文件放与队列 DB 同目录。
+    lock_path = os.path.expanduser(cfg["ctrl"]["db"]) + ".lock"
+    lock_fd = acquire_singleton_lock(lock_path)
+    if lock_fd is None:
+        print("petrel-ctrl: another instance holds %s -> exit (0)" % lock_path)
+        return 0
+
+    svc = SyncService(cfg, creds.get("nas") or {}, print, notifier)
+
+    stop = {"run": True}
+    signal.signal(signal.SIGTERM,
+                  lambda s, f: stop.update(run=False))
+    if svc.nas.get("enabled", True):
+        svc.recover()
+        svc._connect_nas()
+    while stop["run"]:
+        t0 = time.time()
+        try:
+            svc.tick()
+        except Exception as e:
+            print("tick error: %r" % e)
+        if args.once:
+            break
+        time.sleep(max(0.2, cfg["ctrl"]["poll_sec"] - (time.time() - t0)))
+    print("petrel-ctrl exit (clean)")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

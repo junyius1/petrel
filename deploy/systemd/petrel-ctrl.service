@@ -1,15 +1,23 @@
 [Unit]
-Description=Petrel NVR — event controller (state machine / storage / NAS sync / ntfy)
-After=network.target petrel-pipe-rgb.service petrel-pipe-nir.service
-Wants=petrel-pipe-rgb.service petrel-pipe-nir.service
+Description=Petrel NVR — NAS SMB sync service + storage monitor + system alerts
+Documentation=file:/opt/petrel/docs/ARCHITECTURE.md
+Wants=network-online.target
+After=network-online.target local-fs.target
+# 单进程（P5）：扫描 recordings 已完成 .mp4 -> SQLite 持久队列 ->
+# smbclient 上传 .part -> size/SHA-256 回读校验 -> 原子 rename -> 删本地。
+# 铁律：远端正式文件验证通过前绝不删本地；NAS 不可用退避重试，恢复自动续传。
+# 系统 ntfy：nas_offline/nas_recovered/low_storage/sync_backlog。
+# 崩溃恢复：启动时对账 UPLOADING/VERIFYING 悬挂任务（重启不丢、不重复上传）。
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/python3 /opt/petrel/src/ctrl/main.py --config /opt/petrel/config/config.local.yaml
 Restart=always
-RestartSec=2
-# 崩溃恢复：SQLite 队列（PENDING/UPLOADING/VERIFYING/SYNCED/RETRY）启动时对账，
-# 覆盖"远端 rename 完成但本地未写 SYNCED"窗口（见 ARCHITECTURE.md D8）
+RestartSec=3
+# 凭据文件路径（nas.* / ntfy.token；600 权限，不入库）
+Environment=PETREL_CRED_FILE=/opt/petrel/credentials.local.yaml
+# /run/petrel 由 pipe 建立；ctrl 的 SMB 认证文件也写这里（重启清空=不落地持久）
+# 同步是后台任务，不阻塞采集/检测/录像；本服务崩溃只影响同步与系统告警。
 
 [Install]
 WantedBy=multi-user.target

@@ -178,18 +178,69 @@ class PersonEventState(object):
 # ----------------------------------------------------------------------------
 # 坐标：检测分辨率 -> 视频分辨率 + clamp
 # ----------------------------------------------------------------------------
-def clamp_boxes(vboxes, w, h, min_size=2):
+def clamp_boxes(vboxes, w, h, min_size=2, min_area=0, min_wh=0, max_wh=0,
+                zones=None):
     """vboxes: [(x,y,ww,hh,score)]（视频分辨率浮点）-> set_boxes 请求体。
-    截断到 [0,w)x[0,h)，小于 min_size 的退化框丢弃。"""
+    截断到 [0,w)x[0,h)，小于 min_size 的退化框丢弃。
+
+    误检过滤（P5 NIR 标定，PRD detector.box_filter）：
+      zones   排除区列表 [[x1,y1,x2,y2],...]：框**中心**落入任一区即丢弃。
+              这是本场景唯一可靠判别（实测依据见下）。
+      min_area / min_wh / max_wh  可选的次级几何过滤（0=关）。
+
+    标定实测（2026-12-06，120 帧 NIR 空房间实况 sweep + 16 帧人物 sweep）：
+      右缘灯/三脚架 FP 的 area[6472,10077]、wh[0.23,0.40]、conf[0.287,0.668]
+      三者都与真实人物**重叠**（真人最窄 67x160 area≈10.8k、wh≈0.38 落在
+      FP 带内）——单凭面积/宽高比/置信度都无法分离（曾按 area=9000/
+      min_wh=0.30 调参，空房间仍 10 次误触发，已证伪）。唯一完美判别是
+      **空间位置**：FP 框中心全部聚在右下角（center x∈[611,619],
+      y∈[388,398]，55/55 落入角区），37 个人物框 0/37 落入——FP 是固定在
+      右缘灯/三脚架的静态误检区，用配置化排除区消除。"""
+    zones = zones or []
     out = []
     for x, y, ww, hh, _sc in vboxes:
         x1 = max(0, int(round(x)))
         y1 = max(0, int(round(y)))
         x2 = min(w, int(round(x + ww)))
         y2 = min(h, int(round(y + hh)))
-        if x2 - x1 >= min_size and y2 - y1 >= min_size:
-            out.append({"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1})
+        cw, ch = x2 - x1, y2 - y1
+        if cw < min_size or ch < min_size:
+            continue
+        if min_area and cw * ch < min_area:
+            continue
+        if min_wh and (cw / float(ch)) < min_wh:
+            continue
+        if max_wh and (cw / float(ch)) > max_wh:
+            continue
+        cx = (x1 + x2) / 2.0
+        cy = (y1 + y2) / 2.0
+        in_zone = False
+        for z in zones:
+            if z[0] <= cx <= z[2] and z[1] <= cy <= z[3]:
+                in_zone = True
+                break
+        if in_zone:
+            continue
+        out.append({"x": x1, "y": y1, "w": cw, "h": ch})
     return out
+
+
+def box_filter_spec(dsec, cam):
+    """detector.box_filter 配置：base + 按相机覆盖 -> {zones,min_area,min_wh,max_wh}。
+    zones 为 [[x1,y1,x2,y2],...]（视频分辨率坐标），按相机覆盖。"""
+    bf = dsec.get("box_filter") or {}
+    spec = {"zones": list(bf.get("zones") or []),
+            "min_area": float(bf.get("min_area", 0) or 0),
+            "min_wh": float(bf.get("min_wh", 0) or 0),
+            "max_wh": float(bf.get("max_wh", 0) or 0)}
+    ov = bf.get(cam) or {}
+    if ov.get("zones"):
+        spec["zones"] = list(ov["zones"])
+    for k in ("min_area", "min_wh", "max_wh"):
+        if ov.get(k):
+            spec[k] = float(ov[k])
+    return spec
+
 
 
 # ----------------------------------------------------------------------------
@@ -239,6 +290,53 @@ def do_actions(client, actions, log):
 
 
 # ----------------------------------------------------------------------------
+# ntfy（P5 事件告警；缺配置/缺依赖一律降级为静默，不影响主路径）
+# ----------------------------------------------------------------------------
+def build_notifier(nsec, log):
+    if not nsec.get("enabled", False):
+        return None
+    url = (nsec.get("url") or "").strip()
+    topic = (nsec.get("topic") or "").strip()
+    if not url or not topic:
+        log("ntfy disabled (config ntfy.url/topic missing)")
+        return None
+    token = ""
+    try:
+        sys.path.insert(0, os.path.abspath(os.path.join(HERE, "..", "common")))
+        from cred import load_credentials
+        cred_path = os.environ.get("PETREL_CRED_FILE") or os.path.join(
+            HERE, "..", "..", "credentials.local.yaml")
+        token = (load_credentials(cred_path).get("ntfy") or {}).get("token", "") or ""
+    except Exception as e:
+        log("ntfy: credentials load failed (%r); tokenless send" % (e,))
+    try:
+        from ntfy_client import NtfyNotifier
+    except Exception as e:
+        log("ntfy disabled (import failed: %r)" % (e,))
+        return None
+    n = NtfyNotifier(url=url, topic=topic, token=token,
+                     max_retries=int(nsec.get("max_retries", 2)),
+                     enabled=True, log=log)
+    log("ntfy enabled url=%s topic=%s token=%s" % (url, topic, ("yes" if token else "NO!")))
+    return n
+
+
+def notify_event(notifier, action, arg, cam, vboxes, t_ev_start, log):
+    """事件边界 ntfy。永不抛异常（调用方再包一层双保险）。"""
+    if notifier is None:
+        return
+    try:
+        if action == "start_rec":
+            top = max(vboxes, key=lambda b: b[4]) if vboxes else (0, 0, 0, 0, 0.0)
+            notifier.event_start(cam, len(vboxes), top[4], arg)
+        elif action == "stop_rec":
+            dur = (time.time() - t_ev_start) if t_ev_start else 0.0
+            notifier.event_end(cam, dur, arg)
+    except Exception as e:
+        log("ntfy notify error (ignored): %r" % (e,))
+
+
+# ----------------------------------------------------------------------------
 # live 主循环
 # ----------------------------------------------------------------------------
 def run_live(cam, cfg_path, stop_evt, log):
@@ -246,19 +344,22 @@ def run_live(cam, cfg_path, stop_evt, log):
     import proto
     from proto import PipeClient, PipeError
 
-    dsec, esec = load_sections(cfg_path, "detector", "event")
+    dsec, esec, nsec = load_sections(cfg_path, "detector", "event", "ntfy")
     model = dsec.get("model")
     if not model or not os.path.exists(model):
         log("FATAL: model missing: %s" % model)
         return 2
     interval_ms = int(dsec.get("poll_interval_ms", 250))
     conf = conf_for_cam(dsec, cam)
+    bspec = box_filter_spec(dsec, cam)
     no_person_s = float(esec.get("no_person_timeout_sec", 15))
     min_event_s = float(esec.get("min_event_sec", 3))
+    notifier = build_notifier(nsec, log)
+    t_ev_start = None
 
-    log("detector live starting cam=%s model=%s conf=%.2f "
+    log("detector live starting cam=%s model=%s conf=%.2f filter=%s "
         "interval=%dms no_person_timeout=%.0fs min_event=%.0fs"
-        % (cam, model, conf, interval_ms, no_person_s, min_event_s))
+        % (cam, model, conf, bspec, interval_ms, no_person_s, min_event_s))
 
     rpath = (dsec.get("npu") or {}).get("rpath") or "/usr/lib"
     det = Detector(model, rpath=rpath, conf_thres=conf,
@@ -276,17 +377,25 @@ def run_live(cam, cfg_path, stop_evt, log):
             img = nv12_to_rgb(nv12, DET_W, DET_H)
             boxes, run_us = det.infer(img)
             vboxes = det.to_video(boxes, DET_W, DET_H)
-            req = clamp_boxes(vboxes, DET_W, DET_H)
+            req = clamp_boxes(vboxes, DET_W, DET_H,
+                              min_area=bspec["min_area"],
+                              min_wh=bspec["min_wh"],
+                              max_wh=bspec["max_wh"],
+                              zones=bspec["zones"])
             client.call(proto.PRT_SET_BOXES, {"boxes": req, "ttl_ms": BOX_TTL_MS})
             actions = sm.on_detection(len(req) > 0)
             if actions:
+                if any(a == "start_rec" for a, _ in actions):
+                    t_ev_start = time.time()
                 do_actions(client, actions, log)
-            if boxes:
+                for a, arg in actions:
+                    notify_event(notifier, a, arg, cam, vboxes, t_ev_start, log)
+            if req:
                 n_det += 1
-                top = vboxes[0]
-                log("person n=%d top=(%d,%d %dx%d %.2f) npu=%.0fms"
-                    % (len(vboxes), int(top[0]), int(top[1]),
-                       int(top[2]), int(top[3]), top[4], run_us / 1000.0))
+                top = req[0]
+                log("person n=%d top=(%d,%d %dx%d) npu=%.0fms"
+                    % (len(req), top["x"], top["y"], top["w"], top["h"],
+                       run_us / 1000.0))
         except PipeError as e:
             log("pipe unavailable: %s (retry; 状态机不动作)" % e)
         except Exception as e:
@@ -503,6 +612,30 @@ def selftest():
                  {"x": 590, "y": 470, "w": 50, "h": 10}])
     print("  [4] clamp boxes: %s -> %s" % (cs, "PASS" if t4 else "FAIL"))
     ok = ok and t4
+
+    # 5) NIR 排除区（P5 标定：area/wh/conf 均无法分离 FP 与真人，空间位置才是
+    #    完美判别——FP 中心聚在右下角 [611..619, 388..398]，真人 0/37 落入）
+    fp_box = (593.0, 300.0, 45.6, 182.2, 0.65)    # 右缘灯/三脚架持续 FP（center≈611,391）
+    person_box = (500.0, 77.0, 67.5, 159.8, 0.69)  # 真实人物（center≈534,157）
+    zone = [[590, 360, 640, 480]]                 # 标定出的右下角排除区
+    cs = clamp_boxes([fp_box, person_box], 640, 480, zones=zone)
+    # round(500+67.5)=568 -> w=68; round(77+159.8)=237 -> h=160
+    t5 = (len(cs) == 1 and cs[0]["w"] == 68 and cs[0]["h"] == 160)
+    # 关闭过滤（无 zones）时两者都保留（回归保护：默认行为与 P4 一致）
+    cs_off = clamp_boxes([fp_box, person_box], 640, 480)
+    t5 = t5 and (len(cs_off) == 2)
+    # 近缘真人（右上角 x~555 y~62，远离排除区）必须保留
+    near_person = (555.0, 62.0, 83.2, 184.6, 0.60)  # center≈597,154（在 zone 上方）
+    cs_near = clamp_boxes([near_person], 640, 480, zones=zone)
+    t5 = t5 and (len(cs_near) == 1)
+    # box_filter_spec：zones 按相机覆盖，rgb 无 zones
+    spec = box_filter_spec({"box_filter": {"nir": {"zones": [[590, 360, 640, 480]]}}}, "nir")
+    spec_rgb = box_filter_spec({"box_filter": {"nir": {"zones": [[590, 360, 640, 480]]}}}, "rgb")
+    t5 = t5 and (spec["zones"] == [[590, 360, 640, 480]] and spec_rgb["zones"] == [])
+    print("  [5] NIR exclusion zone (fp dropped, person kept): %s -> %s"
+          % (cs, "PASS" if t5 else "FAIL"))
+    ok = ok and t5
+
 
     print("SELFTEST %s" % ("OK" if ok else "FAILED"))
     return 0 if ok else 1
