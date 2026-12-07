@@ -215,7 +215,7 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             "\"frames_encoded\":%llu,\"frames_decoded_hw\":%llu,"
             "\"stage_ms\":{\"decode\":%.2f,\"rga\":%.2f,\"encode\":%.2f},"
             "\"boxes_active\":%d,\"pipeline\":\"%s\","
-              "\"feed_consec_fail\":%llu,\"last_encode_age_ms\":%llu,\\"pipeline_dead\\":%s",
+              "\"feed_consec_fail\":%llu,\"last_encode_age_ms\":%llu,\"pipeline_dead\":%s",
             cam, running ? "true" : "false", status,
             (unsigned long long)cap->frames_captured,
             (unsigned long long)cap->frames_dropped,

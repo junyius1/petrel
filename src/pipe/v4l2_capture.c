@@ -168,7 +168,7 @@ static void cap_release_bufs(v4l2_cap_t *cap) {
     cap->base = NULL;
 }
 
-int v4l2_cap_open
+int v4l2_cap_open(v4l2_cap_t *cap, const cconfig_t *cfg) {
     int fd = open(cap->devpath, O_RDWR | O_NONBLOCK);
     if (fd < 0) { fprintf(stderr, "%s: open %s: %s\n", APP, cap->devpath, strerror(errno)); return -1; }
 
