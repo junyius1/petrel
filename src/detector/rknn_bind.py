@@ -158,6 +158,17 @@ class RKNN(object):
         self.n_in, self.n_out = self.io.n_input, self.io.n_output
         self.in_attr = self._query_attr(RKNN_QUERY_INPUT_ATTR, 0)
         self.out_attrs = [self._query_attr(RKNN_QUERY_OUTPUT_ATTR, i) for i in range(self.n_out)]
+        # P8: 输入/输出 buffer 预分配并跨 infer 复用。
+        # 长稳实证：每次 infer 新建输入 buffer 时 RSS 按 ~0.88MB/次（恰为
+        # 640x480x3 输入尺寸）线性上涨，~200 次后驱动内部池才回收一次
+        # （锯齿状内存）。复用同一 buffer 后驱动滞留封顶一份，消除锯齿。
+        import numpy as np
+        self._in_buf = (ctypes.c_uint8 * int(self.in_attr.n_elems))()
+        self._out_np = []
+        for i in range(self.n_out):
+            a = self.out_attrs[i]
+            dt = np.uint8 if a.type == RKNN_TENSOR_UINT8 else np.float32
+            self._out_np.append(np.zeros(int(a.n_elems), dtype=dt))
 
     def _query_attr(self, cmd, idx):
         a = rknn_tensor_attr()
@@ -193,12 +204,15 @@ class RKNN(object):
 
     def infer(self, img_nhwc_uint8):
         """img_nhwc_uint8: (H, W, 3) uint8 NHWC。返回 (n_out 个 float32 array (n_elems,)) + run_us。
-        反量化：(u8 - zp) * scale；want_float=0。"""
+        反量化：(u8 - zp) * scale；want_float=0。
+        输入/输出 buffer 复用 __init__ 预分配（见 P8 注释）。"""
+        import numpy as np
         arr = img_nhwc_uint8.reshape(-1)
-        buf = (ctypes.c_uint8 * arr.nbytes).from_buffer_copy(arr)
+        # 拷入预分配输入 buffer（不再每帧新建 ~0.88MB ctypes 数组）
+        self._in_buf[:] = arr
         inp = rknn_input()
         inp.index = 0
-        inp.buf = ctypes.cast(buf, ctypes.c_void_p)
+        inp.buf = ctypes.cast(self._in_buf, ctypes.c_void_p)
         inp.size = ctypes.c_uint32(arr.nbytes)
         inp.pass_through = 0
         inp.type = RKNN_TENSOR_UINT8
@@ -211,14 +225,8 @@ class RKNN(object):
         if rc != RKNN_SUCC:
             raise RKNNError("rknn_run: %s" % _errname(rc))
         outs = (rknn_output * self.n_out)()
-        import numpy as np
-        bufs = []
         for i in range(self.n_out):
-            a = self.out_attrs[i]
-            n = a.n_elems
-            dt = np.uint8 if a.type == RKNN_TENSOR_UINT8 else np.float32
-            bufarr = np.zeros(n, dtype=dt)
-            bufs.append(bufarr)
+            bufarr = self._out_np[i]
             outs[i].want_float = 0
             outs[i].is_prealloc = 1
             outs[i].index = i
@@ -230,7 +238,7 @@ class RKNN(object):
         res = []
         for i in range(self.n_out):
             a = self.out_attrs[i]
-            raw = bufs[i].copy()
+            raw = self._out_np[i].copy()
             if a.qnt_type == 2 and a.type == RKNN_TENSOR_UINT8:  # AFFINE_UINT8
                 res.append((raw.astype(np.float32) - float(a.zp)) * float(a.scale))
             else:
