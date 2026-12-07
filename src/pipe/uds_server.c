@@ -135,7 +135,7 @@ static int parse_boxes(const char *s, hwpipe_box_t *out, int maxn) {
 
 int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
                       long reconnect_interval_ms, const cconfig_t *cfg,
-                      hwpipe_t *pipe, recorder_t *rec) {
+                      hwpipe_t *pipe, recorder_t *rec, int pipeline_dead) {
     struct sockaddr_un addr; socklen_t alen = sizeof addr;
     int cfd = accept(s->lfd, (struct sockaddr *)&addr, &alen);
     if (cfd < 0) return 0;
@@ -186,10 +186,23 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
         double dec_ms = 0, rga_ms = 0, enc_ms = 0;
         uint64_t enc_frames = 0, dec_frames = cap->frames_captured;
         int nboxes = 0;
+        /* P8 管线健康（2026-12-07 长稳）：解码持续失败时 captured 照涨
+         * （fps 虚高）、编码归零，旧字段全绿掩盖故障。这两个字段让故障
+         * 在 stats 上显形，供 detector/ctrl/运维判断录像链路是否可用。 */
+        uint64_t feed_fail = 0, enc_age_ms = 0;
         if (pipe) {
             hwpipe_stage_ms(pipe, &dec_ms, &rga_ms, &enc_ms);
             enc_frames = hwpipe_frames_encoded(pipe);
             nboxes = hwpipe_active_boxes(pipe);
+            feed_fail = hwpipe_feed_consec_fail(pipe);
+            {
+                struct timespec mts;
+                clock_gettime(CLOCK_MONOTONIC, &mts);
+                uint64_t mnow = (uint64_t)(mts.tv_sec * 1000 +
+                                           mts.tv_nsec / 1e6);
+                uint64_t last = hwpipe_last_encode_ms(pipe);
+                enc_age_ms = last ? (mnow > last ? mnow - last : 0) : 0;
+            }
         }
         snprintf(extra, sizeof extra,
             ",\"cam\":\"%s\",\"running\":%s,\"status\":\"%s\","
@@ -201,7 +214,8 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             "\"devpath\":\"%s\","
             "\"frames_encoded\":%llu,\"frames_decoded_hw\":%llu,"
             "\"stage_ms\":{\"decode\":%.2f,\"rga\":%.2f,\"encode\":%.2f},"
-            "\"boxes_active\":%d,\"pipeline\":\"%s\"",
+            "\"boxes_active\":%d,\"pipeline\":\"%s\","
+              "\"feed_consec_fail\":%llu,\"last_encode_age_ms\":%llu,\\"pipeline_dead\\":%s",
             cam, running ? "true" : "false", status,
             (unsigned long long)cap->frames_captured,
             (unsigned long long)cap->frames_dropped,
@@ -215,7 +229,10 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             (unsigned long long)enc_frames,
             (unsigned long long)dec_frames,
             dec_ms, rga_ms, enc_ms, nboxes,
-            pipe ? "on" : "off");
+            pipe ? "on" : "off",
+            (unsigned long long)feed_fail,
+            (unsigned long long)enc_age_ms,
+            pipeline_dead ? "true" : "false");
         reply_json(cfd, PRT_STATS, 1, NULL, extra);
         break;
     }
@@ -311,15 +328,18 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             break;
         }
         char final[400] = {0};
-        if (recorder_stop(rec, final, sizeof final) != 0) {
+        int sret = recorder_stop(rec, final, sizeof final);
+        if (sret < 0) {
             reply_json(cfd, PRT_STOP_REC, 0, "recorder_stop failed", NULL);
             break;
         }
-        char extra[500];
+        char extra[560];
+        /* sret==1 = 零字节空录像（编码链路失效期间），已删除，标注 empty */
         snprintf(extra, sizeof extra,
-                 ",\"file\":\"%s\",\"bytes\":%llu,\"duration_ms\":%lld",
+                 ",\"file\":\"%s\",\"bytes\":%llu,\"duration_ms\":%lld,\"empty\":%s",
                  final, (unsigned long long)rec->bytes_raw,
-                 (long long)((time(NULL) - rec->start_unix) * 1000));
+                 (long long)((time(NULL) - rec->start_unix) * 1000),
+                 sret == 1 ? "true" : "false");
         reply_json(cfd, PRT_STOP_REC, 1, NULL, extra);
         break;
     }

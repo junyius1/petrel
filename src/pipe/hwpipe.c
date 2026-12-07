@@ -108,6 +108,8 @@ struct hwpipe {
     double sum_dec_ms, sum_rga_ms, sum_enc_ms;
     int green_ok;
     int have_latest;             /* down_bo 持有最近一帧未画框的 640x480 NV12 */
+    uint64_t feed_consec_fail;   /* P8：连续 feed 失败（成功产出清零） */
+    uint64_t last_encode_ms;     /* P8：最近编码出包时刻（monotonic ms） */
 };
 
 /* ---------- 解码 ---------- */
@@ -303,6 +305,7 @@ static int enc_one(hwpipe_t *p) {
     }
     /* pb 是固定轮转 buffer，不归池（MPP 1.4.0 池归还后不复用，见 struct 注释） */
     p->frames_enc++;
+    p->last_encode_ms = (uint64_t)now_ms();   /* P8：编码健康锚点 */
     return 0;
 }
 
@@ -506,8 +509,12 @@ int hwpipe_feed(hwpipe_t *p, const uint8_t *mjpg, size_t mjpg_sz) {
 
     /* 2) 解码本帧（阻塞） */
     memcpy(p->slot, mjpg, mjpg_sz);
-    if (dec_run(p) != 0)
+    if (dec_run(p) != 0) {
+        if (!produced) p->feed_consec_fail++;
         return produced ? 0 : -1;
+    }
+    if (produced)
+        p->feed_consec_fail = 0;      /* 有产出 = 管线健康 */
     return produced ? 1 : 0;
 }
 
@@ -565,6 +572,9 @@ int hwpipe_width(const hwpipe_t *p) { return p ? p->w : 0; }
 int hwpipe_height(const hwpipe_t *p) { return p ? p->h : 0; }
 
 uint64_t hwpipe_frames_encoded(const hwpipe_t *p) { return p ? p->frames_enc : 0; }
+
+uint64_t hwpipe_feed_consec_fail(const hwpipe_t *p) { return p ? p->feed_consec_fail : 0; }
+uint64_t hwpipe_last_encode_ms(const hwpipe_t *p) { return p ? p->last_encode_ms : 0; }
 
 void hwpipe_stage_ms(const hwpipe_t *p, double *dec, double *rga, double *enc) {
     if (!p) return;

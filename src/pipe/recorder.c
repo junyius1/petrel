@@ -238,6 +238,16 @@ int recorder_stop(recorder_t *r, char *final, size_t final_sz) {
     char pidf[760];
     snprintf(pidf, sizeof pidf, "%s.pid", r->mp4_path);
     unlink(pidf);
+    /* P8（2026-12-07 长稳）：零字节录像 = 编码链路失效期间的"空事件录像"。
+     * 不删则留 0 字节 .mp4 孤儿（ctrl 按设计忽略，故障在录像目录里不可见）。
+     * 直接 unlink，返回 1 供 UDS 应答标注 empty。 */
+    struct stat stf;
+    if (stat(finalp, &stf) == 0 && stf.st_size == 0) {
+        fprintf(stderr, "%s: EMPTY recording removed: %s\n", APP, finalp);
+        unlink(finalp);
+        r->active = 0;
+        return 1;
+    }
     r->active = 0;
     return 0;
 }

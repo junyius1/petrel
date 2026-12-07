@@ -267,6 +267,75 @@ def conf_for_cam(dsec, cam):
 # ----------------------------------------------------------------------------
 # 动作执行（真实 UDS）
 # ----------------------------------------------------------------------------
+class InferWatchdog(object):
+    """NPU inference watchdog (P8, 2026-12-07 soak defect #1).
+
+    Soak evidence: after RKNN 1.x driver corruption, infer() blocks
+    forever (main thread stuck in C-layer futex, SIGTERM never
+    delivered, kill -TERM cannot kill it); a fresh process's infer
+    hangs the same way. The watchdog runs infer in a worker thread
+    and the main thread waits with a timeout: on timeout/exception it
+    sends ntfy (best effort) then os._exit(1) (skip all destructors;
+    the main thread may already be unkillable, so a graceful exit is
+    impossible). Timeout default 15s (normal infer ~50-150ms; soak
+    measured a hang >90s with no return)."""
+
+    def __init__(self, detector, timeout=15.0, on_dead=None, log=None):
+        self.det = detector
+        self.timeout = timeout
+        self.on_dead = on_dead
+        self.log = log
+
+    def run(self, img):
+        import threading
+        box = {"out": None, "err": None}
+
+        def worker():
+            try:
+                box["out"] = self.det.infer(img)
+            except Exception as e:
+                box["err"] = e
+
+        t = threading.Thread(target=worker)
+        t.daemon = True
+        t.start()
+        t.join(self.timeout)
+        if t.is_alive():
+            self._dead("infer timeout >%ds (NPU driver suspected hang)"
+                       % int(self.timeout))
+        if box["err"] is not None:
+            self._dead("infer exception: %r" % (box["err"],))
+        return box["out"]
+
+    def _dead(self, reason):
+        if self.log:
+            try:
+                self.log("WATCHDOG %s -> os._exit(1)" % reason)
+            except Exception:
+                pass
+        if self.on_dead:
+            try:
+                self.on_dead(reason)
+            except Exception:
+                pass
+        os._exit(1)
+
+
+def _watchdog_notify(notifier, cam, reason, log):
+    """Watchdog ntfy (synchronous best effort; failures never block exit)."""
+    if notifier is None:
+        return
+    try:
+        notifier.send(
+            "Petrel: detector crash [%s]" % cam,
+            "NPU watchdog: %s. detector exit(1); systemd restart expected. "
+            "Repeated occurrences need a device reboot." % reason,
+            priority="high", tags="rotating_light",
+            dedup_key="wdog_%s" % cam, dedup_window=120.0)
+    except Exception as e:
+        log("watchdog ntfy failed (ignored): %r" % (e,))
+
+
 def do_actions(client, actions, log):
     """执行状态机动作。start_rec/stop_rec 失败不致命：记日志，状态机已推进
     （pipe 恢复后下一事件正常；残留 .incomplete 由 pipe 启动清理兜底）。"""
@@ -367,6 +436,11 @@ def run_live(cam, cfg_path, stop_evt, log):
                    max_det=int(dsec.get("max_det", 30)))
     sm = PersonEventState(no_person_s, min_event_s, time.time, log, cam)
     client = PipeClient(cam, timeout=5.0)
+    # P8: NPU inference watchdog (hang -> ntfy + os._exit(1), see InferWatchdog)
+    watchdog = InferWatchdog(
+        det, timeout=float(dsec.get("infer_watchdog_sec", 15)),
+        on_dead=lambda r: _watchdog_notify(notifier, cam, r, log),
+        log=log)
 
     n_det = 0
     t_last_report = time.time()
@@ -375,7 +449,7 @@ def run_live(cam, cfg_path, stop_evt, log):
         try:
             nv12 = client.request_frame(DET_W, DET_H)
             img = nv12_to_rgb(nv12, DET_W, DET_H)
-            boxes, run_us = det.infer(img)
+            boxes, run_us = watchdog.run(img)
             vboxes = det.to_video(boxes, DET_W, DET_H)
             req = clamp_boxes(vboxes, DET_W, DET_H,
                               min_area=bspec["min_area"],

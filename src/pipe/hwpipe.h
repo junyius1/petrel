@@ -66,4 +66,11 @@ int  hwpipe_height(const hwpipe_t *p);
 uint64_t hwpipe_frames_encoded(const hwpipe_t *p);
 void     hwpipe_stage_ms(const hwpipe_t *p, double *dec, double *rga, double *enc);
 
+/* P8 健康监控（2026-12-07 长稳：解码/转换持续失败时编码帧率静默归零，
+ * 统计全绿但录像链路已死 10 小时无人知晓）：
+ *   feed_consec_fail — 连续 hwpipe_feed 失败次数（成功产出清零）
+ *   last_encode_ms   — 最近一次编码出包时刻（monotonic ms；0 = 尚未出包） */
+uint64_t hwpipe_feed_consec_fail(const hwpipe_t *p);
+uint64_t hwpipe_last_encode_ms(const hwpipe_t *p);
+
 #endif

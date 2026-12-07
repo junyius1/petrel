@@ -77,6 +77,10 @@ detector:
         - [590, 360, 640, 480]
 
   poll_interval_ms: 250                 # 检测器拉帧间隔（2–5 fps 自节流）
+    infer_watchdog_sec: 15                # NPU 推理看门狗（P8）：infer 超此秒数不返回
+                                          # -> ntfy 告警 + 进程 exit(1) 由 systemd 重启。
+                                          # 长稳实证 RKNN 驱动挂死后 infer 永久阻塞且
+                                          # SIGTERM 杀不掉，看门狗是唯一自恢复路径。
   npu:
     transfer_proxy_socket: /dev/socket/ntb   # npu_transfer_proxy（firefly 驱动包提供）
     rpath: /usr/lib

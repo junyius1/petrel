@@ -171,6 +171,10 @@ class SyncQueue(object):
             ",".join("?" * len(states)),)
         return self.db.execute(q, states).fetchone()[0]
 
+    def total_count(self):
+        cur = self.db.execute("SELECT COUNT(*) FROM sync_tasks")
+        return int(cur.fetchone()[0])
+
     def pending_count(self):
         return self.count_state((SQ_PENDING, SQ_RETRY, SQ_UPLOADING,
                                  SQ_VERIFYING))
@@ -546,6 +550,11 @@ def main(argv):
     if svc.nas.get("enabled", True):
         svc.recover()
         svc._connect_nas()
+    # P8 周期心跳（2026-12-07 长稳：稳态 10h 零日志，进程是否活着/健康
+    # 只能事后靠 DB 反推。每 60s 一行：队列 pending/total、NAS 状态、
+    # 录像盘剩余 GB、本次启动以来同步完成数。）
+    t_last_beat = 0.0
+    n_synced_since_boot = 0
     while stop["run"]:
         t0 = time.time()
         try:
@@ -554,6 +563,16 @@ def main(argv):
             print("tick error: %r" % e)
         if args.once:
             break
+        if t0 - t_last_beat >= 60:
+            t_last_beat = t0
+            try:
+                st = os.statvfs(svc.rec_dir)
+                free_gb = st.f_bavail * st.f_frsize / 1e9
+            except Exception:
+                free_gb = -1.0
+            print("[ctrl] cycle60s: pending=%d total=%d nas=%s disk_free=%.1fGB"
+                  % (svc.q.pending_count(), svc.q.total_count(),
+                     "ok" if svc.nas_ok else "down", free_gb))
         time.sleep(max(0.2, cfg["ctrl"]["poll_sec"] - (time.time() - t0)))
     print("petrel-ctrl exit (clean)")
     return 0

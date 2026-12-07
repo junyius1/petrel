@@ -153,7 +153,22 @@ static void apply_one(const char *name, const char *val, void *user) {
     ax->n_ok++;
 }
 
-int v4l2_cap_open(v4l2_cap_t *cap, const cconfig_t *cfg) {
+/* 释放已 mmap 的 V4L2 缓冲（幂等）。
+ * P8（2026-12-07 长稳）：mmap 映射持有 video 节点——open 失败路径只 close(fd)
+ * 不 munmap 时，泄漏的映射令同路径后续所有 open 的 S_FMT 永远 EBUSY，
+ * 重连循环被**自己**锁死（实测 run#2/#3 各累积 8/16 个残留映射后无法恢复，
+ * 最终需 USB 重绑定/断电）。任何 REQBUFS 之后的失败路径必须经此释放。 */
+static void cap_release_bufs(v4l2_cap_t *cap) {
+    for (int i = 0; i < V4L2_MAX_BUFS; i++) {
+        if (cap->bufs[i].ptr && cap->bufs[i].ptr != MAP_FAILED)
+            munmap(cap->bufs[i].ptr, cap->bufs[i].len);
+        cap->bufs[i].ptr = NULL; cap->bufs[i].queued = 0;
+    }
+    cap->bufsz = 0;
+    cap->base = NULL;
+}
+
+int v4l2_cap_open
     int fd = open(cap->devpath, O_RDWR | O_NONBLOCK);
     if (fd < 0) { fprintf(stderr, "%s: open %s: %s\n", APP, cap->devpath, strerror(errno)); return -1; }
 
@@ -195,7 +210,8 @@ int v4l2_cap_open(v4l2_cap_t *cap, const cconfig_t *cfg) {
     for (unsigned i = 0; i < rb.count && i < V4L2_MAX_BUFS; i++) {
         struct v4l2_buffer b = { .index = i, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP };
         if (ioctl(fd, VIDIOC_QUERYBUF, &b) != 0) {
-            fprintf(stderr, "%s: QUERYBUF %u: %s\n", APP, i, strerror(errno)); close(fd); return -1;
+            fprintf(stderr, "%s: QUERYBUF %u: %s\n", APP, i, strerror(errno));
+            cap_release_bufs(cap); close(fd); return -1;
         }
         cap->bufs[i].idx = (int)i;
         cap->bufs[i].len = b.length;
@@ -203,20 +219,23 @@ int v4l2_cap_open(v4l2_cap_t *cap, const cconfig_t *cfg) {
         cap->bufs[i].ptr = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
         cap->bufs[i].queued = 0;
         if (cap->bufs[i].ptr == MAP_FAILED) {
-            fprintf(stderr, "%s: mmap %u: %s\n", APP, i, strerror(errno)); close(fd); return -1;
+            fprintf(stderr, "%s: mmap %u: %s\n", APP, i, strerror(errno));
+            cap_release_bufs(cap); close(fd); return -1;
         }
     }
     for (unsigned i = 0; i < rb.count && i < V4L2_MAX_BUFS; i++) {
         struct v4l2_buffer b = { .index = i, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP };
         if (ioctl(fd, VIDIOC_QBUF, &b) != 0) {
-            fprintf(stderr, "%s: QBUF %u: %s\n", APP, i, strerror(errno)); close(fd); return -1;
+            fprintf(stderr, "%s: QBUF %u: %s\n", APP, i, strerror(errno));
+            cap_release_bufs(cap); close(fd); return -1;
         }
         cap->bufs[i].queued = 1;
     }
 
     enum v4l2_buf_type bt = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (ioctl(fd, VIDIOC_STREAMON, &bt) != 0) {
-        fprintf(stderr, "%s: STREAMON: %s\n", APP, strerror(errno)); close(fd); return -1;
+        fprintf(stderr, "%s: STREAMON: %s\n", APP, strerror(errno));
+        cap_release_bufs(cap); close(fd); return -1;
     }
 
     cap->fd = fd;
@@ -234,12 +253,7 @@ void v4l2_cap_close(v4l2_cap_t *cap) {
         close(cap->fd);
         cap->fd = -1;
     }
-    for (int i = 0; i < V4L2_MAX_BUFS; i++) {
-        if (cap->bufs[i].ptr && cap->bufs[i].ptr != MAP_FAILED) {
-            munmap(cap->bufs[i].ptr, cap->bufs[i].len);
-        }
-        cap->bufs[i].ptr = NULL; cap->bufs[i].queued = 0;
-    }
+    cap_release_bufs(cap);
 }
 
 /* ---------- DQBUF ---------- */

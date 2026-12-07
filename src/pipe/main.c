@@ -17,6 +17,7 @@
  */
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -38,6 +39,13 @@
 
 static volatile sig_atomic_t g_running = 1;
 static void on_signal(int sig) { (void)sig; g_running = 0; }
+
+/* P8 管线死亡标志（2026-12-07 长稳）：解码/编码持续失败、无有效输出时置 1。
+ * 置位后 UDS STATS 标 pipeline_dead=true（故障显形），主循环收尾时退出码
+ * 由 0 变 1——长稳实证该故障进程内不可自愈（解码器状态损坏、mmap 残留），
+ * 进程退出由 systemd Restart=always 拉起新进程是唯一恢复手段。
+ * volatile sig_atomic_t 保证看门狗线程与主线程间可见性。 */
+static volatile sig_atomic_t g_pipeline_dead = 0;
 
 static void log_line(const char *cam, const char *fmt, ...) __attribute__((format(printf,2,3)));
 static char g_cam[8] = "?";
@@ -74,6 +82,62 @@ static void on_frame(void *user, const void *data, size_t len) {
 static void on_packet(const uint8_t *data, size_t len, void *user) {
     struct sink_ctx *sc = user;
     recorder_feed(sc->rec, data, len);
+}
+
+/* ---------- P8 管线死亡看门狗（2026-12-07 长稳缺陷 2 修复） ----------
+ * 长稳实证：RGB MJPG 解码器损坏后 captured 照涨、编码归零、旧统计全绿，
+ * 录像链路静默死亡 10 小时无人知晓。判据（满足其一即判死）：
+ *   a) 连续 hwpipe_feed 失败 >= 3000 次（解码持续错误且无任何产出）；
+ *   b) 曾出过包但距上次编码出包 > 30s（编码链路停摆）。
+ * 从未出过包时不判死（初始化/首包阶段；首包后本判据天然激活）。
+ * 判死前置：相机正在供帧（最近帧年龄 < 3x watchdog）——断连/重连期间
+ * 编码器合法停摆，不判死（避免与 v4l2 重连机制互相干扰）。
+ * 判死动作：置 g_pipeline_dead（STATS 显形）+ 日志 + g_running=0
+ * （走正常收尾：停录像落盘 + _exit(1)，systemd 自动重启）。每 5s 检查。 */
+static void *deadwatch_thread(void *arg) {
+    struct sink_ctx *sc = (struct sink_ctx *)arg;
+    hwpipe_t *pipe = sc->pipe;
+    const uint64_t fail_thresh = 3000;
+    const long enc_stall_ms = 30 * 1000;
+    while (g_running) {
+        sleep(5);
+        if (!g_running || !pipe) break;
+        if (hwpipe_frames_encoded(pipe) == 0)
+            continue;     /* 尚未出过包：初始化/首包阶段，不判死 */
+        /* 相机供帧判定：最近帧年龄 < 3x watchdog 视为"相机正在供帧"。
+         * 断连/重连期间（编码器合法停摆、无新帧）不判死——那由 v4l2
+         * 看门狗+重连机制处理；只有"相机在供帧但管线没产出"才是真故障。 */
+        long cap_age = v4l2_cap_last_frame_age_ms(sc->cap);
+        long cap_live_ms = (long)sc->cap->watchdog_ms * 3;
+        int camera_live = (cap_age >= 0) && (cap_age <= cap_live_ms);
+        uint64_t ff = hwpipe_feed_consec_fail(pipe);
+        uint64_t age_ms = 0;
+        {
+            struct timespec mts;
+            clock_gettime(CLOCK_MONOTONIC, &mts);
+            uint64_t mnow = (uint64_t)(mts.tv_sec * 1000 + mts.tv_nsec / 1e6);
+            uint64_t last = hwpipe_last_encode_ms(pipe);
+            if (last && mnow > last)
+                age_ms = mnow - last;
+        }
+        if (camera_live && ff >= fail_thresh) {
+            log_line(g_cam, "PIPELINE DEAD: consecutive feed failures=%llu"
+                     " -> exiting(1) for supervisor restart",
+                     (unsigned long long)ff);
+            g_pipeline_dead = 1;
+            g_running = 0;
+            break;
+        }
+        if (camera_live && age_ms > (uint64_t)enc_stall_ms) {
+            log_line(g_cam, "PIPELINE DEAD: no encoded packet for %llu ms"
+                     " -> exiting(1) for supervisor restart",
+                     (unsigned long long)age_ms);
+            g_pipeline_dead = 1;
+            g_running = 0;
+            break;
+        }
+    }
+    return NULL;
 }
 
 static void usage(const char *p) {
@@ -195,6 +259,16 @@ int main(int argc, char **argv) {
     uds_server_t *uds = uds_server_start(sockpath);
     if (uds) log_line(cam, "uds listening on %s", sockpath);
 
+    /* P8：管线死亡看门狗（仅 pipeline ON 时启用） */
+    pthread_t deadwatch;
+    int deadwatch_on = 0;
+    if (!no_pipeline) {
+        if (pthread_create(&deadwatch, NULL, deadwatch_thread, &sc) == 0)
+            deadwatch_on = 1;
+        else
+            log_line(cam, "deadwatch: pthread_create failed (degraded)");
+    }
+
     /* --- 主循环 --- */
     /* 退避用时间戳实现：重连等待期间 poll(uds, 1s) 保持 UDS 响应，
      * 使 stats 能区分 open/reconnecting（A02/A03 证据）。 */
@@ -234,7 +308,8 @@ int main(int argc, char **argv) {
             }
             int pr = poll(&ufd, (nfds_t)nf, 1000);
             if (pr > 0 && (ufd.revents & POLLIN)) {
-                if (uds_server_handle(uds, &cap, cam, recon_ms, cfg, pipe, &rec) < 0)
+                if (uds_server_handle(uds, &cap, cam, recon_ms, cfg, pipe,
+                                      &rec, (int)g_pipeline_dead) < 0)
                     log_line(cam, "uds: protocol error, client dropped");
             }
             continue;
@@ -287,7 +362,8 @@ int main(int argc, char **argv) {
 
         /* UDS 请求 */
         if (uds && (pfds[1].revents & POLLIN)) {
-            if (uds_server_handle(uds, &cap, cam, recon_ms, cfg, pipe, &rec) < 0) {
+            if (uds_server_handle(uds, &cap, cam, recon_ms, cfg, pipe,
+                                   &rec, (int)g_pipeline_dead) < 0) {
                 log_line(cam, "uds: protocol error, client dropped");
             }
         }
@@ -308,6 +384,8 @@ int main(int argc, char **argv) {
              (unsigned long long)cap.errors,
              (unsigned long long)sc.feed_errors,
              pipe ? (unsigned long long)hwpipe_frames_encoded(pipe) : 0ULL);
-    fflush(stderr);
-    _exit(0);
+      if (deadwatch_on)
+          pthread_join(deadwatch, NULL);
+      fflush(stderr);
+      _exit(g_pipeline_dead ? 1 : 0);
 }

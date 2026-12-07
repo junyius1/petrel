@@ -32,6 +32,6 @@ int uds_server_fd(const uds_server_t *s);
  */
 int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
                       long reconnect_interval_ms, const cconfig_t *cfg,
-                      hwpipe_t *pipe, recorder_t *rec);
+                      hwpipe_t *pipe, recorder_t *rec, int pipeline_dead);
 
 #endif
