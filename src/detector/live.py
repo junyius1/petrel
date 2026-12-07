@@ -336,6 +336,32 @@ def _watchdog_notify(notifier, cam, reason, log):
         log("watchdog ntfy failed (ignored): %r" % (e,))
 
 
+def _self_rss_mb():
+    try:
+        for line in open("/proc/%d/status" % os.getpid()):
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return -1.0
+
+
+def _rss_guard_notify(notifier, cam, mb, log):
+    """RSS guard ntfy (best effort)."""
+    if notifier is None:
+        return
+    try:
+        notifier.send(
+            "Petrel: detector RSS guard [%s]" % cam,
+            "VmRSS %.0fMB > limit: detector exit(1); supervisor/systemd "
+            "restart expected. Repeated occurrences => V2 memory fix."
+            % mb,
+            priority="high", tags="warning",
+            dedup_key="rssg_%s" % cam, dedup_window=120.0)
+    except Exception as e:
+        log("rss guard ntfy failed (ignored): %r" % (e,))
+
+
 def do_actions(client, actions, log):
     """执行状态机动作。start_rec/stop_rec 失败不致命：记日志，状态机已推进
     （pipe 恢复后下一事件正常；残留 .incomplete 由 pipe 启动清理兜底）。"""
@@ -442,8 +468,11 @@ def run_live(cam, cfg_path, stop_evt, log):
         on_dead=lambda r: _watchdog_notify(notifier, cam, r, log),
         log=log)
 
+    # P8: detector RSS 守护（RKNN/推理路径内存缓涨 → 到水位自退重启回收）
+    rss_limit_mb = float(dsec.get("rss_limit_mb", 300))
     n_det = 0
     t_last_report = time.time()
+    t_last_rss = time.time()
     while not stop_evt.is_set():
         t0 = time.time()
         try:
@@ -474,6 +503,17 @@ def run_live(cam, cfg_path, stop_evt, log):
             log("pipe unavailable: %s (retry; 状态机不动作)" % e)
         except Exception as e:
             log("cycle error: %r (retry)" % e)
+        # P8 RSS 守护：每 5s 查一次（比 pipe 的 5s deadwatch 同频）
+        t_now = time.time()
+        if t_now - t_last_rss > 5.0:
+            t_last_rss = t_now
+            rss_mb = _self_rss_mb()
+            if rss_mb > rss_limit_mb:
+                log("RSS GUARD: VmRSS %.0fMB > %.0fMB -> exit(1) "
+                    "(supervisor/systemd restart recovers)"
+                    % (rss_mb, rss_limit_mb))
+                _rss_guard_notify(notifier, cam, rss_mb, log)
+                os._exit(1)
         # 自节流：检测周期本身 ~250-400ms；快于 interval 时补睡
         elapsed_ms = (time.time() - t0) * 1000.0
         if elapsed_ms < interval_ms and not stop_evt.is_set():

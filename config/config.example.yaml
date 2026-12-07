@@ -81,6 +81,9 @@ detector:
                                           # -> ntfy 告警 + 进程 exit(1) 由 systemd 重启。
                                           # 长稳实证 RKNN 驱动挂死后 infer 永久阻塞且
                                           # SIGTERM 杀不掉，看门狗是唯一自恢复路径。
+    rss_limit_mb: 300                     # detector RSS 水位守护（P8）：VmRSS 超此值
+                                          # 自退(1) 由 supervisor/systemd 重启回收
+                                          # （RKNN 内存缓涨缓解，根因 V2 排查）。
   npu:
     transfer_proxy_socket: /dev/socket/ntb   # npu_transfer_proxy（firefly 驱动包提供）
     rpath: /usr/lib
