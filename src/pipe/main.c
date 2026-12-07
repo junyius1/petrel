@@ -47,6 +47,13 @@ static void on_signal(int sig) { (void)sig; g_running = 0; }
  * volatile sig_atomic_t 保证看门狗线程与主线程间可见性。 */
 static volatile sig_atomic_t g_pipeline_dead = 0;
 
+/* P8 mem guard: RSS watchdog for MPP 1.4.0 per-frame leak.
+ * Soak measured ~256 B/frame (19 MB/h); 24/7 -> +400 MB/day,
+ * hits the 1.9 GB device ceiling in ~10 days -> OOM reboot.
+ * Self-restart at a fixed ceiling returns to the ~20 MB
+ * baseline; gentler than OOM. V2: upgrade MPP to fix root cause. */
+static volatile sig_atomic_t g_mem_leak = 0;
+
 static void log_line(const char *cam, const char *fmt, ...) __attribute__((format(printf,2,3)));
 static char g_cam[8] = "?";
 static void log_line(const char *cam, const char *fmt, ...) {
@@ -94,6 +101,25 @@ static void on_packet(const uint8_t *data, size_t len, void *user) {
  * 编码器合法停摆，不判死（避免与 v4l2 重连机制互相干扰）。
  * 判死动作：置 g_pipeline_dead（STATS 显形）+ 日志 + g_running=0
  * （走正常收尾：停录像落盘 + _exit(1)，systemd 自动重启）。每 5s 检查。 */
+/* own VmRSS in kB; -1 on failure. */
+static long self_rss_kb(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    long kb = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            kb = atol(line + 6);
+            break;
+        }
+    }
+    fclose(f);
+    return kb;
+}
+
+/* mem ceiling: 300 MB (see deadwatch comment). */
+#define MEM_LIMIT_KB (300L * 1024L)
+
 static void *deadwatch_thread(void *arg) {
     struct sink_ctx *sc = (struct sink_ctx *)arg;
     hwpipe_t *pipe = sc->pipe;
@@ -135,6 +161,20 @@ static void *deadwatch_thread(void *arg) {
             g_pipeline_dead = 1;
             g_running = 0;
             break;
+        }
+        /* mem ceiling: MPP vendor per-frame leak is not fixable in
+         * user space; self-restart keeps RSS near baseline. Only
+         * checks after first packet (steady state). */
+        {
+            long rss = self_rss_kb();
+            if (rss > MEM_LIMIT_KB) {
+                log_line(g_cam, "MEM LEAK GUARD: RSS=%ld kB > %ld kB"
+                         " (MPP per-frame leak) -> exiting(1) for restart",
+                         rss, (long)MEM_LIMIT_KB);
+                g_mem_leak = 1;
+                g_running = 0;
+                break;
+            }
         }
     }
     return NULL;
@@ -387,5 +427,5 @@ int main(int argc, char **argv) {
       if (deadwatch_on)
           pthread_join(deadwatch, NULL);
       fflush(stderr);
-      _exit(g_pipeline_dead ? 1 : 0);
+      _exit((g_pipeline_dead || g_mem_leak) ? 1 : 0);
 }
