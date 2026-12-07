@@ -503,7 +503,23 @@ def acquire_singleton_lock(lock_path):
     return fd
 
 
+def _line_buffered_stdout():
+    """stdout 行缓冲（P8）。重定向到文件/journald 时 Python 默认全缓冲，
+    心跳/入队/SYNCED 日志会在缓冲区攒够或进程退出才落盘——长稳实证 ctrl
+    日志 10h 零字节（除缓冲外无其他输出）。行缓冲保证日志实时可见，
+    排障时不丢时间线。3.6 兼容（sys.stdout.reconfigure 是 3.7+）。"""
+    import io
+    if hasattr(sys.stdout, "fileno"):
+        try:
+            sys.stdout = io.TextIOWrapper(
+                sys.stdout.detach(), encoding=sys.stdout.encoding,
+                errors=sys.stdout.errors, line_buffering=True)
+        except Exception:
+            pass
+
+
 def main(argv):
+    _line_buffered_stdout()
     ap = argparse.ArgumentParser(description="petrel-ctrl: NAS sync service")
     ap.add_argument("--config", default=os.path.join(
         _ROOT, "config", "config.example.yaml"))
