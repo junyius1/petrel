@@ -72,5 +72,7 @@ void     hwpipe_stage_ms(const hwpipe_t *p, double *dec, double *rga, double *en
  *   last_encode_ms   — 最近一次编码出包时刻（monotonic ms；0 = 尚未出包） */
 uint64_t hwpipe_feed_consec_fail(const hwpipe_t *p);
 uint64_t hwpipe_last_encode_ms(const hwpipe_t *p);
+uint64_t hwpipe_draw_ok(const hwpipe_t *p);
+uint64_t hwpipe_draw_fail(const hwpipe_t *p);
 
 #endif

@@ -88,6 +88,7 @@ struct hwpipe {
     /* ---- 检测框 ---- */
     hwpipe_box_t boxes[HWPIPE_MAX_BOXES];
     int nboxes;
+    uint64_t draw_ok, draw_fail;   /* P8.1：画框 blit 成功/失败计数（防静默） */
 
     /* ---- MPP H.264 编码器 ---- */
     MppCtx enc_ctx;
@@ -205,27 +206,43 @@ static int rga_draw_strip(hwpipe_t *p, int ox, int oy, int ew, int eh) {
     int sfd = horiz ? p->strip_h_fd : p->strip_v_fd;
     int sw = horiz ? STRIP_H_W : STRIP_V_W;
     int sh = horiz ? STRIP_H_H : STRIP_V_H;
+    /* P8.1: RGA 对齐要求——dst NV12 需 x/y/w/h 全偶数；src RGBA8888 需
+     * w/h 为 4 的倍数（x=y=0 已对齐）。检测框尺寸任意（19/6/459/21…），
+     * 原样喂入使 blit 100% 失败（长稳 25 万+ 次 rga blit fail，框从未真正
+     * 画到录像上；P3 probe 验证用的是对齐尺寸固定框，故漏检）。
+     * dst：位置/尺寸向下取偶（偏 <=1px 不可见；rga_draw_box 已预裁剪到
+     * 画面内，p->w/h 为偶数，故不越界）。
+     * src：尺寸向上补 4（纯色条，多画的 0-3px 与内容同色，无副作用；
+     * 上限检查防超 strip 容量 2048x8 / 8x2048，正常框不可能触及）。 */
+    int dx = ox & ~1, dy = oy & ~1;
+    int dw = ew & ~1, dh = eh & ~1;
+    if (dw < 2 || dh < 2) return -1;
+    if (dx + dw > p->w || dy + dh > p->h) return -1;
+    int sws = (ew + 3) & ~3, shs = (eh + 3) & ~3;
+    if (sws > sw || shs > sh) return -1;
     rga_info_t si = {0}, di = {0};
     si.fd = sfd; si.virAddr = sbo->ptr; si.mmuFlag = 1;
     si.format = RK_FORMAT_RGBA_8888;
-    rga_set_rect(&si.rect, 0, 0, ew, eh, sw, sh, RK_FORMAT_RGBA_8888);
+    rga_set_rect(&si.rect, 0, 0, sws, shs, sw, sh, RK_FORMAT_RGBA_8888);
     di.fd = p->nv12_fd; di.virAddr = p->nv12_bo.ptr; di.mmuFlag = 1;
     di.format = RK_FORMAT_YCbCr_420_SP;
-    rga_set_rect(&di.rect, ox, oy, ew, eh, p->w, p->h, RK_FORMAT_YCbCr_420_SP);
-    return c_RkRgaBlit(&si, &di, NULL);
+    rga_set_rect(&di.rect, dx, dy, dw, dh, p->w, p->h, RK_FORMAT_YCbCr_420_SP);
+    return c_RkRgaBlit(&si, &di, NULL) == 0 ? 0 : -1;
 }
 
-static void rga_draw_box(hwpipe_t *p, int x, int y, int bw, int bh) {
+static int rga_draw_box(hwpipe_t *p, int x, int y, int bw, int bh) {
     const int T = 6;                       /* 边框厚度（hwpipe_probe 同款） */
+    int rc = 0;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     if (x + bw > p->w) bw = p->w - x;
     if (y + bh > p->h) bh = p->h - y;
-    if (bw < 2 * T || bh < 2 * T) return;
-    (void)rga_draw_strip(p, x, y, bw, T);
-    (void)rga_draw_strip(p, x, y + bh - T, bw, T);
-    (void)rga_draw_strip(p, x, y, T, bh);
-    (void)rga_draw_strip(p, x + bw - T, y, T, bh);
+    if (bw < 2 * T || bh < 2 * T) return -1;
+    rc |= rga_draw_strip(p, x, y, bw, T);
+    rc |= rga_draw_strip(p, x, y + bh - T, bw, T);
+    rc |= rga_draw_strip(p, x, y, T, bh);
+    rc |= rga_draw_strip(p, x + bw - T, y, T, bh);
+    return rc;
 }
 
 static int rga_csc_nv16_to_nv12(hwpipe_t *p, int src_fd) {
@@ -493,9 +510,13 @@ int hwpipe_feed(hwpipe_t *p, const uint8_t *mjpg, size_t mjpg_sz) {
             double t1 = now_ms();
             uint64_t nowm = (uint64_t)t1;
             for (int i = 0; i < p->nboxes; i++) {
-                if (p->boxes[i].expire_ms == 0 || nowm < p->boxes[i].expire_ms)
-                    rga_draw_box(p, p->boxes[i].x, p->boxes[i].y,
-                                 p->boxes[i].w, p->boxes[i].h);
+                if (p->boxes[i].expire_ms != 0 && nowm >= p->boxes[i].expire_ms)
+                    continue;
+                if (rga_draw_box(p, p->boxes[i].x, p->boxes[i].y,
+                                 p->boxes[i].w, p->boxes[i].h) == 0)
+                    p->draw_ok++;
+                else
+                    p->draw_fail++;
             }
             __clear_cache(p->nv12_bo.ptr, (char *)p->nv12_bo.ptr + p->nv12_bo.size);
             double t2 = now_ms();
@@ -575,6 +596,10 @@ uint64_t hwpipe_frames_encoded(const hwpipe_t *p) { return p ? p->frames_enc : 0
 
 uint64_t hwpipe_feed_consec_fail(const hwpipe_t *p) { return p ? p->feed_consec_fail : 0; }
 uint64_t hwpipe_last_encode_ms(const hwpipe_t *p) { return p ? p->last_encode_ms : 0; }
+
+uint64_t hwpipe_draw_ok(const hwpipe_t *p) { return p ? p->draw_ok : 0; }
+uint64_t hwpipe_draw_fail(const hwpipe_t *p) { return p ? p->draw_fail : 0; }
+
 
 void hwpipe_stage_ms(const hwpipe_t *p, double *dec, double *rga, double *enc) {
     if (!p) return;
