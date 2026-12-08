@@ -124,7 +124,7 @@ smbclient 封装见 `src/ctrl/smb_sync.py`（每次操作独立子进程，会�
   + 入队即返回，HTTP+有限重试在守护 worker 线程；队列有界(32)满则丢弃。
 - 告警类型：`event_start`/`event_end`（detector 发）+ `nas_offline`/
   `nas_recovered`/`low_storage`/`sync_backlog`（ctrl 发）。
-- token 在 `credentials.local.yaml`（600，不入 git）；ntfy 宕机只记日志
+- 指向设备自建 ntfy（`petrel-ntfy.service`，无认证）；ntfy 宕机只记日志
   （P6 修复：同步版会阻塞检测主循环 10–27s）。
 
 ## 6. 配置与凭据分层（PRD §14.13）
@@ -132,7 +132,7 @@ smbclient 封装见 `src/ctrl/smb_sync.py`（每次操作独立子进程，会�
 | 文件 | 内容 | 入库 |
 |---|---|---|
 | `config/config.example.yaml` → 部署为 `config.local.yaml` | 运行参数（采集/检测/事件/录像/NAS 运行/ctrl/ntfy 运行） | ✅ |
-| `credentials.local.yaml`（chmod 600） | `nas.smb_username/password`、`ntfy.token` | ❌（.gitignore） |
+| `credentials.local.yaml`（chmod 600） | `nas.smb_username/password` | ❌（.gitignore） |
 
 ctrl 启动时合并：凭据**只填充** config 缺省字段，config 显式值优先
 （部署可覆盖/测试可指向别处）。

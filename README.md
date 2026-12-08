@@ -52,7 +52,7 @@ src/ctrl/  main.py(同步队列+监控) smb_sync.py(smbclient 封装)
 scripts/   convert_yolov5n_rknn.py / hwprobe / hwtest（硬件探针, 仅开发用）
 ```
 
-**不入库**（`.gitignore`）：`credentials.local.yaml`（NAS 密码/ntfy token）、
+**不入库**（`.gitignore`）：`credentials.local.yaml`（NAS 密码）、
 `*.rknn`/`*.onnx`/`*.npz`、`scripts/RK3399Pro_npu`、`scripts/rknn-toolkit`、
 `scripts/rockchip-librga-demo`（vendor 大目录）、`/tmp` 工件与大媒体。
 

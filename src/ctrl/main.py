@@ -477,7 +477,6 @@ def _make_notifier(cfg):
             break
     nt = cfg["ntfy"]
     n = NtfyNotifier(url=nt.get("url", ""), topic=nt.get("topic", ""),
-                     token=(creds.get("ntfy") or {}).get("token", ""),
                      max_retries=nt.get("max_retries", 2),
                      enabled=bool(nt.get("enabled", False)))
     return n, creds
@@ -528,7 +527,7 @@ def main(argv):
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
 
-    # 凭据合并：NAS 连接参数（ip/share/path/用户名/密码）与 ntfy token 全在
+    # 凭据合并：NAS 连接参数（ip/share/path/用户名/密码）全在
     # credentials.local.yaml（不入库，PRD §14.13）。凭据只**填充** config 缺省
     # 字段；config 里显式写的值优先（部署可覆盖/测试可指向别处）。
     notifier, creds = _make_notifier(cfg)

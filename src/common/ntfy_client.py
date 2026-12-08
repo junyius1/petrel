@@ -8,9 +8,9 @@
     同 topic 全局最短间隔 min_interval（避免多路同时告警刷屏）。
   - 调用方决定语义：人物事件（live.py）与系统告警（ctrl）都用本类。
 
-ntfy 协议（https://docs.ntfy.sh/publish/）：
-  POST {url}/{topic}，body = 消息文本，头 Title/Priority/Tags；
-  访问令牌用 Authorization: Bearer <token>。
+  ntfy 协议（https://docs.ntfy.sh/publish/）：
+    POST {url}/{topic}，body = 消息文本，头 Title/Priority/Tags。
+    本部署目标为设备自建 ntfy（无认证、无公共配额），不带访问令牌。
 """
 from __future__ import print_function
 import queue
@@ -37,11 +37,10 @@ class NtfyNotifier(object):
     HTTP POST 与有限重试在守护 worker 线程内执行——ntfy 宕机时**不阻塞
     调用方**（P6 A14 实测：同步版在不可达端点阻塞检测主循环 10-27s）。
     队列有界，满则丢弃并计数（告警可丢，主路径不可卡）。"""
-    def __init__(self, url, topic, token=None, timeout=DEFAULT_TIMEOUT,
+    def __init__(self, url, topic, timeout=DEFAULT_TIMEOUT,
                  max_retries=2, retry_base=0.5, enabled=True, log=None):
         self.url = (url or "").rstrip("/")
         self.topic = topic or "petrel"
-        self.token = token or None
         self.timeout = timeout
         self.max_retries = max(0, int(max_retries))
         self.retry_base = retry_base
@@ -70,8 +69,6 @@ class NtfyNotifier(object):
             req.add_header("Priority", priority)
         if tags:
             req.add_header("Tags", tags if isinstance(tags, str) else ",".join(tags))
-        if self.token:
-            req.add_header("Authorization", "Bearer " + self.token)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 code = getattr(resp, "getcode", lambda: 200)()

@@ -395,24 +395,16 @@ def build_notifier(nsec, log):
     if not url or not topic:
         log("ntfy disabled (config ntfy.url/topic missing)")
         return None
-    token = ""
     try:
         sys.path.insert(0, os.path.abspath(os.path.join(HERE, "..", "common")))
-        from cred import load_credentials
-        cred_path = os.environ.get("PETREL_CRED_FILE") or os.path.join(
-            HERE, "..", "..", "credentials.local.yaml")
-        token = (load_credentials(cred_path).get("ntfy") or {}).get("token", "") or ""
-    except Exception as e:
-        log("ntfy: credentials load failed (%r); tokenless send" % (e,))
-    try:
         from ntfy_client import NtfyNotifier
     except Exception as e:
         log("ntfy disabled (import failed: %r)" % (e,))
         return None
-    n = NtfyNotifier(url=url, topic=topic, token=token,
+    n = NtfyNotifier(url=url, topic=topic,
                      max_retries=int(nsec.get("max_retries", 2)),
                      enabled=True, log=log)
-    log("ntfy enabled url=%s topic=%s token=%s" % (url, topic, ("yes" if token else "NO!")))
+    log("ntfy enabled url=%s topic=%s" % (url, topic))
     return n
 
 

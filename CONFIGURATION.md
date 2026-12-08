@@ -3,12 +3,12 @@
 **两个文件，职责分离（PRD §14.13 秘密不入 git）：**
 
 - `config/config.local.yaml`（部署自 `config/config.example.yaml`）——**运行参数**，可入库。
-- `credentials.local.yaml`（`chmod 600`，不入库）——**秘密**：NAS 用户名/密码、ntfy token。
+- `credentials.local.yaml`（`chmod 600`，不入库）——**秘密**：NAS 用户名/密码。
 
 petrel-ctrl 启动时自动合并：凭据**只填充** config 缺省的 NAS 连接字段，config
-里显式写的值优先（便于测试指向别处/部署覆盖）。detector 读 ntfy 段 + 凭据里的
-`ntfy.token`。两层 YAML 子集解析（无 PyYAML 依赖路径：`cred.py`；detector/ctrl
-亦可用系统 PyYAML），坏格式/缺文件返回 `{}` 不抛异常。
+里显式写的值优先（便于测试指向别处/部署覆盖）。detector 读 ntfy 段（指向设备
+自建 ntfy，无认证）。两层 YAML 子集解析（无 PyYAML 依赖路径：`cred.py`；
+detector/ctrl 亦可用系统 PyYAML），坏格式/缺文件返回 `{}` 不抛异常。
 
 ---
 
@@ -130,9 +130,8 @@ ctrl:
 ```yaml
 ntfy:
   enabled: true
-  url: https://ntfy.sh              # 自建实例改这里
+  url: http://127.0.0.1:8080       # 设备自建 ntfy（petrel-ntfy.service）
   topic: petrel
-  # token 在 credentials.local.yaml 的 ntfy.token（不入 git）
   dedup_window_sec: 60              # （文档字段；实际窗口在 ntfy_client 各便捷方法内固定）
   min_interval_sec: 30              # 同 topic 最短告警间隔（限频）
   max_retries: 3                    # 单次发送有限重试（0.5s/1.0s 退避，worker 线程内）
@@ -164,8 +163,6 @@ nas:
   target_dir: petrel                # 可选覆盖 config 的 nas.target_dir
   smb_username: <user>
   smb_password: <secret>
-ntfy:
-  token: <token>
 ```
 
 ctrl 启动时写 `/run/petrel/nas_auth`（`username=/password=`，chmod 600）供

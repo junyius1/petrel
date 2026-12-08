@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """petrel 凭据加载（生产侧）。
 
-独立 600 权限凭据文件（PRD §6.1/§14.13：SMB 密码、ntfy token 不硬编码、不入库）。
+独立 600 权限凭据文件（PRD §6.1/§14.13：SMB 密码不硬编码、不入库）。
 文件格式为 2 层 YAML 子集（与 scripts/hwprobe/ssh_helper._load_creds 同构，
 但本文件为生产代码、不依赖 probe 工具）。
 
@@ -9,8 +9,6 @@
     nas:
       smb_username: petrel
       smb_password: <secret>
-    ntfy:
-      token: <token>
 
 读取失败/缺文件不抛异常（返回 {} 或 None），由调用方决定降级语义
 （NAS 不可用不得影响录像，PRD §10）。
