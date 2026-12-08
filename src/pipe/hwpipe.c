@@ -237,7 +237,8 @@ static int rga_draw_box(hwpipe_t *p, int x, int y, int bw, int bh) {
     if (y < 0) y = 0;
     if (x + bw > p->w) bw = p->w - x;
     if (y + bh > p->h) bh = p->h - y;
-    if (bw < 2 * T || bh < 2 * T) return -1;
+    /* 比边框还薄的退化框：跳过（中性，不计 draw_fail——那是 RGA 真失败） */
+    if (bw < 2 * T || bh < 2 * T) return 0;
     rc |= rga_draw_strip(p, x, y, bw, T);
     rc |= rga_draw_strip(p, x, y + bh - T, bw, T);
     rc |= rga_draw_strip(p, x, y, T, bh);
