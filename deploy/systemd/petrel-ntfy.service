@@ -1,0 +1,35 @@
+[Unit]
+Description=Petrel NVR — self-hosted ntfy notification server (LAN, port 8080)
+Documentation=https://docs.ntfy.sh/
+After=network.target
+
+# 自托管 ntfy（P8.1 决策）：替代公共 ntfy.sh——免费版有每日消息配额
+# （实测约 500 条/天/IP，长稳期 detector 事件风暴即撞墙 429），且事件
+# 通知不必经公共云。二进制 /usr/local/bin/ntfy 由 deploy.sh 从官方
+# release 下载（Linux arm64）。配置 config.local.yaml ntfy.url =
+# http://127.0.0.1:8080；手机订阅 <设备IP>:8080 的 topic。
+# 崩溃恢复：Restart=on-failure；ntfy 不可用只影响告警投递，
+# 绝不影响采集/检测/录像（PRD §10 隔离原则，ntfy_client 异步+限频）。
+
+[Service]
+Type=simple
+User=ntfy
+Group=ntfy
+RuntimeDirectory=ntfy
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/ntfy serve --listen-http :8080 --no-log-dates
+ExecReload=/bin/kill --signal HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=10000
+# 与官方 ntfy.service 模板一致的加固项
+PrivateDevices=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+RestrictRealtime=true
+ProtectHostname=true
+
+[Install]
+WantedBy=multi-user.target

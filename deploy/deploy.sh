@@ -54,7 +54,7 @@ put_file() {
 
 # ---------------------------------------------------------------- 停止/卸载
 if [ "$ACTION" = "stop" ]; then
-  for u in petrel-ctrl petrel-detector-nir petrel-detector-rgb petrel-pipe-nir petrel-pipe-rgb; do
+  for u in petrel-ctrl petrel-detector-nir petrel-detector-rgb petrel-pipe-nir petrel-pipe-rgb petrel-ntfy; do
     run "systemctl disable --now $u 2>/dev/null || true"
   done
   echo "已停止并禁用全部 petrel 服务（数据保留在 $INSTALL/data）"
@@ -144,8 +144,20 @@ if ! run "test -x $INSTALL/bin/petrel-pipe"; then
   run "cd /tmp/petrel-cbuild && mkdir -p build && cd build && cmake ../pipe -DCMAKE_BUILD_TYPE=Release && make -j2 && cp petrel-pipe $INSTALL/bin/petrel-pipe && chmod +x $INSTALL/bin/petrel-pipe"
 fi
 
+# ntfy 自托管通知服务器（P8.1：替代公共 ntfy.sh，无配额/不经公共云）
+NTFY_VER="2.38.3"
+if ! run "test -x /usr/local/bin/ntfy"; then
+  echo "    下载 ntfy v$NTFY_VER (Linux arm64)..."
+  run "cd /tmp && curl -sL --retry 2 --max-time 180 -o ntfy.tar.gz \
+       https://github.com/binwiederhier/ntfy/releases/download/v$NTFY_VER/ntfy_${NTFY_VER}_linux_arm64.tar.gz \
+       && tar xzf ntfy.tar.gz && sudo install -m 755 ntfy_${NTFY_VER}_linux_arm64/ntfy /usr/local/bin/ntfy \
+       && rm -rf /tmp/ntfy.tar.gz /tmp/ntfy_${NTFY_VER}_linux_arm64"
+  run "/usr/local/bin/ntfy --version | head -1"
+fi
+run "id ntfy >/dev/null 2>&1 || sudo useradd -r -s /usr/sbin/nologin -d /var/lib/ntfy -m ntfy"
+
 # systemd 单元
-for u in petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
   if [ "$LOCAL" -eq 1 ]; then
     cp "/tmp/petrel-deploy-src/deploy/systemd/$u.service" "/etc/systemd/system/$u.service"
   else
@@ -153,15 +165,15 @@ for u in petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir
   fi
 done
 run "systemctl daemon-reload"
-for u in petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
   run "systemctl enable $u"
 done
 run "mkdir -p /run/petrel && chown firefly:firefly /run/petrel"
-for u in petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
   run "systemctl restart $u"
 done
 sleep 3
-run "systemctl --no-pager --lines=0 status petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl 2>/dev/null | grep -E 'Active:' || true"
+run "systemctl --no-pager --lines=0 status petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl 2>/dev/null | grep -E 'Active:' || true"
 
 # 清理
 [ "$LOCAL" -eq 1 ] && rm -f "$TARBALL"
@@ -174,5 +186,6 @@ echo "   日志:   journalctl -u petrel-pipe-rgb -f   (各单元同)"
 echo "   录像:   $INSTALL/data/recordings/<cam>/<date>/"
 echo "   队列:   $INSTALL/data/state/sync_queue.db"
 echo "   配置:   $INSTALL/config/config.local.yaml"
+echo "   通知:   自建 ntfy  http://<设备IP>:8080  topic=petrel（手机 app 订阅）"
 echo "   验证:   见 TEST_REPORT.md（A01-A15）"
 echo "============================================================"

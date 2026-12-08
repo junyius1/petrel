@@ -122,7 +122,9 @@ ctrl:
 
 ntfy:
   enabled: true
-  url: https://ntfy.sh
+  url: http://127.0.0.1:8080        # 设备自建 ntfy（systemd petrel-ntfy.service，
+                                    # 无公共配额/限频；公网部署可改回 https://ntfy.sh
+                                    # 或自建 NAS 实例 http://<nas>:8080）
   topic: petrel
   # token 放 credentials.local 文件（ntfy.token），不入 git
   dedup_window_sec: 60                  # 同 cam 同类告警去重窗口（事件级）
