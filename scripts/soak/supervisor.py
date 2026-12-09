@@ -63,6 +63,12 @@ def run(name, cmd, cwd):
     state = {"pid": None, "restarts": 0, "started_ts": time.time()}
     wstate(name, **state)
     logf = open(os.path.join(SOAK, "log_%s.log" % name), "a")
+    # P8.2: 组件退出等待上限（秒）。长稳实证（2026-12-08 轮）：pipe 主线程
+    # _exit 后 MPP 内部 2 个工作线程卡 futex_wait 不退出 -> 进程 do_exit 卡在
+    # "半退出"成僵尸（14h），阻塞 proc.wait() 使该路无人重启。MPP 是厂商库、
+    # 线程生命周期不可控，唯一可靠恢复是 SIGKILL（内核杀全部线程）。等待上限
+    # 内正常退出走原路径；超时则强杀后重新等待，确保 run() 永不永久阻塞。
+    WAIT_TIMEOUT = 20
     while time.time() < END_TS:
         proc = subprocess.Popen(cmd, cwd=cwd, env=ENV,
                                 stdout=logf, stderr=subprocess.STDOUT)
@@ -71,8 +77,31 @@ def run(name, cmd, cwd):
         state["started_ts"] = time.time()
         wstate(name, **state)
         log("%s start (run #%d) pid=%d" % (name, state["restarts"], proc.pid))
-        rc = proc.wait()
-        log("%s exit code=%d (run #%d)" % (name, rc, state["restarts"]))
+        waited = 0
+        forced = False
+        while True:
+            try:
+                rc = proc.wait(timeout=WAIT_TIMEOUT)
+                break
+            except subprocess.TimeoutExpired:
+                waited += WAIT_TIMEOUT
+                if not forced:
+                    log("%s: not exited in %ds (suspect stuck worker threads, "
+                        "e.g. MPP) -> SIGKILL" % (name, waited))
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    forced = True
+                # 强杀后继续等 reap；再给 2 个超时周期，仍不 reap 则放弃本
+                # 次等待（僵尸由父 supervisor 最终回收），不阻塞重启。
+                if forced and waited >= WAIT_TIMEOUT * 3:
+                    log("%s: still unreaped after SIGKILL, skipping wait "
+                        "(restart anyway)" % name)
+                    rc = -9
+                    break
+        log("%s exit code=%d (run #%d)%s"
+            % (name, rc, state["restarts"], " [forced-kill]" if forced else ""))
         state["pid"] = None
         wstate(name, **state)
         if time.time() >= END_TS:

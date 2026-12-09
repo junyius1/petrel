@@ -124,7 +124,7 @@ ntfy:
   enabled: true
   url: http://127.0.0.1:8080        # 设备自建 ntfy（systemd petrel-ntfy.service，
                                     # 无公共配额/限频；换实例改 url 即可）
-  topic: petrel
+  topic: petrel-nvr                    # 手机 ntfy App 订阅同名 topic；无 token
   dedup_window_sec: 60                  # 同 cam 同类告警去重窗口（事件级）
   min_interval_sec: 30                  # 同 topic 最短告警间隔（限频）
   max_retries: 3                        # 单次发送有限重试（0.5s/1.0s 退避，worker 线程内）

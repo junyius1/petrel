@@ -426,6 +426,15 @@ int main(int argc, char **argv) {
              pipe ? (unsigned long long)hwpipe_frames_encoded(pipe) : 0ULL);
       if (deadwatch_on)
           pthread_join(deadwatch, NULL);
+      /* P8.2（2026-12-08 长稳缺陷根因）：_exit 前显式 hwpipe_uninit。
+       * 实证：主线程 _exit 后 MPP 1.4.0 内部 2 个工作线程卡 futex_wait 不退出
+       * （do_exit 需等所有线程）-> 进程僵尸 14h，supervisor 阻塞 wait 无人重启。
+       * mpp_destroy 是*显式*销毁（init 失败路径已在用，安全）；R6 的 abort 是
+       * 进程退出时 MPP 静态析构子线程所致，与显式 uninit 不同。显式 uninit
+       * 释放 MPP 上下文、让其内部线程退出 -> 进程干净终止。若该路径异常，
+       * soak supervisor 带超时等待+SIGKILL 仍兜底。 */
+      if (pipe)
+          hwpipe_uninit(pipe), pipe = NULL;
       fflush(stderr);
       _exit((g_pipeline_dead || g_mem_leak) ? 1 : 0);
 }
