@@ -77,6 +77,10 @@ detector:
         - [590, 360, 640, 480]
 
   poll_interval_ms: 250                 # 检测器拉帧间隔（2–5 fps 自节流）
+    # RKNN init 看门狗（P8.2）：Detector() 超此秒数未完成 -> ntfy + exit(1)
+    # 重启。RKNN init 经 npu_transfer_proxy 传数据（recv 无超时），proxy 失能
+    # 时实测永久挂起且无自愈（2026-12-09 长稳实证）。
+    init_timeout_sec: 60
     infer_watchdog_sec: 15                # NPU 推理看门狗（P8）：infer 超此秒数不返回
                                           # -> ntfy 告警 + 进程 exit(1) 由 systemd 重启。
                                           # 长稳实证 RKNN 驱动挂死后 infer 永久阻塞且

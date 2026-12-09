@@ -449,9 +449,36 @@ def run_live(cam, cfg_path, stop_evt, log):
         % (cam, model, conf, bspec, interval_ms, no_person_s, min_event_s))
 
     rpath = (dsec.get("npu") or {}).get("rpath") or "/usr/lib"
-    det = Detector(model, rpath=rpath, conf_thres=conf,
-                   iou_thres=float(dsec.get("iou_threshold", 0.45)),
-                   max_det=int(dsec.get("max_det", 30)))
+    # P8.2 init 看门狗（2026-12-09 长稳缺陷 3 修复）：RKNN 模型初始化经
+    # npu_transfer_proxy（系统级 NPU 传输守护）unix socket 传数据，该 recv
+    # 无超时。实证：proxy 失能时 Detector() 永久挂起——进程在启动第 1 秒
+    # 即死（无检测/无 ntfy/无画框/无录像），InferWatchdog 尚未构建、
+    # SIGTERM 也杀不掉挂死的 C 层 recv，无任何自愈。修法：worker 线程
+    # init + 主线程限时 join，超时 ntfy + os._exit(1)（kill 全部线程）
+    # 交 supervisor/systemd 重启；重启后 proxy 若已恢复即自愈。
+    import threading
+    init_timeout = float(dsec.get("init_timeout_sec", 60))
+    det_box = {}
+    def _init_worker():
+        det_box["det"] = Detector(model, rpath=rpath, conf_thres=conf,
+                                  iou_thres=float(dsec.get("iou_threshold", 0.45)),
+                                  max_det=int(dsec.get("max_det", 30)))
+    iw = threading.Thread(target=_init_worker)
+    iw.daemon = True
+    iw.start()
+    iw.join(init_timeout)
+    if "det" not in det_box:
+        log("INIT WATCHDOG: Detector() not finished in %ds (npu_transfer_proxy "
+            "hang, init path has no timeout) -> ntfy + exit(1)" % init_timeout)
+        try:
+            if notifier is not None:
+                notifier.send("[%s] NPU init hang" % cam,
+                              "detector rknn init >%ds 无返回 (npu_transfer_proxy "
+                              "疑似失能), 进程自退, 等待重启" % init_timeout)
+        except Exception as ex:
+            log("init watchdog ntfy failed (ignored): %r" % (ex,))
+        os._exit(1)
+    det = det_box["det"]
     sm = PersonEventState(no_person_s, min_event_s, time.time, log, cam)
     client = PipeClient(cam, timeout=5.0)
     # P8: NPU inference watchdog (hang -> ntfy + os._exit(1), see InferWatchdog)
