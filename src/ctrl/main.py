@@ -427,9 +427,10 @@ class SyncService(object):
         碎片化 MP4（moof+mdat 独立片段）任何时刻都可播放（P8.5 实证：正在
         录的 518MB 文件抽帧正常），NAS 侧即可回看正在发生的事件。
         - 整包重拷（smbclient 无断点续传），仅当文件自上次镜像**增长**且
-          距上次 >= interval 才拷；拷到 xxx.part.mp4.tmp 再 rename 覆盖
-            xxx.part.mp4（原子，避免 NAS 侧
-          读到半写文件）。
+          距上次 >= interval 才拷；put 直接覆盖 xxx.part.mp4（smbclient
+          put 覆盖写，2026-12-09 连续多周期实测）。P8.6r1 用户要求：不留
+          .tmp 暂存名，live/ 目录只出现 xxx.part.mp4。put 中断留截断 part
+          由下周期重拷自愈（fMP4 已完成片段仍可播，尾段至多花屏）。
         - 纯旁路：不删/不改本地、不进主同步队列、失败只记日志下周期再来。
         - 写者（pipe）与拷贝者并发：拷的是增长中的文件，尾部可能有未写完的
           片段；fMP4 已完成的片段仍可播，尾部至多花屏——live 预览可接受。
@@ -461,33 +462,22 @@ class SyncService(object):
                 if (now - prev[1]) < interval:
                     continue   # 未到周期
             remote = self._live_remote(f)
-            # P8.6（2026-12-09 用户要求）：进行中镜像稳定名 = xxx.part.mp4
-            # （_live_remote 已含），以 .mp4 结尾故 NAS 客户端可直接打开
-            # 播放，且与终稿 xxx.mp4 显式区分。
-            # 上传暂存名：xxx.part.mp4.tmp —— put 到临时名再 rename 原子替换，
-            # NAS 客户端任意时刻看到的 xxx.part.mp4 都是完整 fMP4。
-            tmp = remote + ".tmp"
-            ok, detail = self.smb.put(f, tmp)
+            # P8.6r1（2026-12-09 用户要求）：put 直接覆盖 xxx.part.mp4，
+            # 不留 .tmp 暂存名（smbclient put 对已存在目标是覆盖写，
+            # 2026-12-09 连续多周期实测确认）。中断的 part 由下周期
+            # 重拷自愈；live/ 目录任意时刻只出现 xxx.part.mp4。
+            ok, detail = self.smb.put(f, remote)
             if not ok:
                 self.log("live mirror put 失败 %s: %s（下周期重试）"
                          % (os.path.basename(f), detail))
                 self._mirror_state[f] = (size, now)
                 continue
-            # P8.5 修复（2026-12-09 实测）：smbclient 4.7.6 的 rename **不
-            # 覆盖**已存在目标（OBJECT_NAME_COLLISION）——第 2 个镜像周期起
-            # 永远撞上一周期留下的旧版，镜像冻结在首版。先 del 旧目标
-            # 再 rename 替换（NAS 侧毫秒级空窗，live 预览可接受）。
-            st, _ = self.smb.stat(remote)
-            if st and st[0] is not None:
-                self.smb.delete(remote)
-            ok2, detail2 = self.smb.rename(tmp, remote)
-            if not ok2:
-                self.smb.delete(tmp)   # rename 失败：清掉 tmp，下周期整体重拷
             self._mirror_state[f] = (size, now)
-            self.log("live mirror %s (%d B)%s"
-                     % (os.path.basename(f), size,
-                        "" if ok2 else "（rename 失败: %s，下周期重拷）"
-                        % detail2))
+            stem = os.path.basename(f)[:-len(".incomplete")]
+            if stem.endswith(".mp4"):
+                stem = stem[:-len(".mp4")]
+            self.log("live mirror %s.part.mp4 (%d B)"
+                     % (stem, size))
 
     def _cleanup_live_mirror(self, t):
         """终稿 SYNCED 后删 live 镜像（被终稿取代）。best-effort，失败不影响 SYNCED。"""
@@ -506,22 +496,30 @@ class SyncService(object):
                 self.nas.get("target_dir", "petrel"),
                 self.ctrl.get("live_mirror_subdir", "live"),
                 cam, date)
-            # 需清理的 live 残留：
-            #  - xxx.part.mp4          当前 P8.6 稳定名（_live_remote 同源）
-            #  - xxx.part.mp4.tmp      put 成功但 rename 失败期遗留
-            #  - xxx.mp4               P8.6 改名前的旧稳定名（兼容清理）
-            #  - xxx.mp4.part.mp4      首次部署期双重扩展 bug 残留（过渡项）
+            # P8.6r1（2026-12-09 用户要求）：live/ 里完整件去 .part——
+            # 终稿 SYNCED 后把完整终稿写进 live/ 为 xxx.mp4，再删进行中的
+            # xxx.part.mp4（及历史残留形态）。写终稿失败仅 log，不影响
+            # SYNCED（下轮终稿仍在正式目录，live 残留由重试/重启期清）。
+            try:
+                ok, detail = self.smb.put(lp, dirpref + base)
+                if not ok:
+                    self.log("live 终稿写入失败 %s: %s（保留 part 下轮重试）"
+                             % (base, detail))
+                else:
+                    self.log("live 终稿已就绪 %s.mp4" % stem)
+            except Exception as e2:
+                self.log("live 终稿写入异常(忽略) %s: %r" % (base, e2))
+            # 删 live 残留（当前 part / 历史 .tmp / 双重扩展 bug 残留）
             removed = []
             for name in (dirpref + stem + ".part.mp4",
                          dirpref + stem + ".part.mp4.tmp",
-                         dirpref + base,
                          dirpref + base + ".part.mp4"):
                 st, _ = self.smb.stat(name)
                 if st and st[0] is not None:
                     self.smb.delete(name)
                     removed.append(os.path.basename(name))
             if removed:
-                self.log("live mirror 已清理 %s" % ", ".join(removed))
+                self.log("live 进行中已清理 %s" % ", ".join(removed))
             self._mirror_state.pop(lp + ".incomplete", None)
         except Exception as e:
             self.log("live mirror 清理失败(忽略) %s: %r" % (
