@@ -456,11 +456,19 @@ class SyncService(object):
                          % (os.path.basename(f), detail))
                 self._mirror_state[f] = (size, now)
                 continue
-            ok2, _ = self.smb.rename(part, remote)
+            # P8.5 修复（2026-12-09 实测）：smbclient 4.7.6 的 rename **不
+            # 覆盖**已存在目标（OBJECT_NAME_COLLISION）——第 2 个镜像周期起
+            # 永远撞上一周期留下的 final，镜像冻结在首版。先 del 旧 final
+            # 再 rename 替换（NAS 侧毫秒级空窗，live 预览可接受）。
+            st, _ = self.smb.stat(remote)
+            if st and st[0] is not None:
+                self.smb.delete(remote)
+            ok2, detail2 = self.smb.rename(part, remote)
             self._mirror_state[f] = (size, now)
             self.log("live mirror %s (%d B)%s"
                      % (os.path.basename(f), size,
-                        "" if ok2 else "（rename 失败，下周期重拷）"))
+                        "" if ok2 else "（rename 失败: %s，下周期重拷）"
+                        % detail2))
 
     def _cleanup_live_mirror(self, t):
         """终稿 SYNCED 后删 live 镜像（被终稿取代）。best-effort，失败不影响 SYNCED。"""
