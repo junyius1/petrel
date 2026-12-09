@@ -488,6 +488,11 @@ class SyncService(object):
             st, _ = self.smb.stat(remote)
             if st and st[0] is not None:
                 self.smb.delete(remote)
+            # 兜底删残留 .part（rename 失败期可能遗留）
+            stp, _ = self.smb.stat(remote + ".part")
+            if stp and stp[0] is not None:
+                self.smb.delete(remote + ".part")
+            if (st and st[0] is not None) or (stp and stp[0] is not None):
                 self.log("live mirror 已清理 %s" % remote)
             self._mirror_state.pop(lp + ".incomplete", None)
         except Exception as e:
