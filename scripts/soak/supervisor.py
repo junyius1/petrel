@@ -177,8 +177,17 @@ def run(name, cmd, cwd):
     # -> 3s 后重启。
     WAIT_POLL = 2
     while time.time() < END_TS:
-        proc = subprocess.Popen(cmd, cwd=cwd, env=ENV,
-                                stdout=logf, stderr=subprocess.STDOUT)
+        # Popen 可能瞬时失败（二进制缺失/ENOSPC 等）：记录并重试，
+        # child supervisor 不因单次 spawn 失败整体退出（2026-12-09 实证：
+        # pipe 二进制路径错误 -> FileNotFoundError -> child 直接死，
+        # 该路无进程无日志）。
+        try:
+            proc = subprocess.Popen(cmd, cwd=cwd, env=ENV,
+                                    stdout=logf, stderr=subprocess.STDOUT)
+        except Exception as e:
+            log("%s: spawn failed (%r), retry in 3s" % (name, e))
+            time.sleep(3)
+            continue
         state["pid"] = proc.pid
         state["restarts"] += 1
         state["started_ts"] = time.time()
