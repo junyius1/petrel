@@ -400,15 +400,26 @@ class SyncService(object):
 
     # ---------- P8.5 live 镜像（2026-12-09 用户要求：边录边同步 NAS）
     def _live_remote(self, local_inc):
-        """本地 .incomplete 全路径 -> NAS live/ 镜像远端路径（去 .incomplete）。"""
+        """本地 .incomplete 全路径 -> NAS live/ 镜像远端路径。
+
+        P8.6（2026-12-09 用户要求）：未上载完成/进行中的录像命名
+        *.part.mp4（而非终稿 *.mp4，也非 *.mp4.part）——
+          - 以 .mp4 结尾：NAS 客户端按扩展名识别，fMP4 任何时刻可打开播放；
+          - 与终稿 xxx.mp4 显式区分：live/ 目录里看到的 xxx.part.mp4
+            就是"正在录、边录边同步"的文件，事件结束同步终稿后清理。
+        """
         base = os.path.basename(local_inc)
         cam = os.path.basename(os.path.dirname(os.path.dirname(local_inc)))
         date = os.path.basename(os.path.dirname(local_inc))
+        # 本地名 xxx.mp4.incomplete -> 进行中镜像名 xxx.part.mp4
+        # （注意 outname 已含 .mp4，须先剥离再拼 .part.mp4，否则双重扩展）
         outname = base[:-len(".incomplete")]
-        return "%s/%s/%s/%s/%s" % (
+        stem = (outname[:-len(".mp4")]
+                if outname.endswith(".mp4") else outname)
+        return "%s/%s/%s/%s/%s.part.mp4" % (
             self.nas.get("target_dir", "petrel"),
             self.ctrl.get("live_mirror_subdir", "live"),
-            cam, date, outname)
+            cam, date, stem)
 
     def mirror_live(self):
         """活动录像 .incomplete 周期性整包重拷到 NAS live/ 子目录。
@@ -416,7 +427,8 @@ class SyncService(object):
         碎片化 MP4（moof+mdat 独立片段）任何时刻都可播放（P8.5 实证：正在
         录的 518MB 文件抽帧正常），NAS 侧即可回看正在发生的事件。
         - 整包重拷（smbclient 无断点续传），仅当文件自上次镜像**增长**且
-          距上次 >= interval 才拷；拷到 .part 再 rename（原子，避免 NAS 侧
+          距上次 >= interval 才拷；拷到 xxx.part.mp4.tmp 再 rename 覆盖
+            xxx.part.mp4（原子，避免 NAS 侧
           读到半写文件）。
         - 纯旁路：不删/不改本地、不进主同步队列、失败只记日志下周期再来。
         - 写者（pipe）与拷贝者并发：拷的是增长中的文件，尾部可能有未写完的
@@ -449,8 +461,13 @@ class SyncService(object):
                 if (now - prev[1]) < interval:
                     continue   # 未到周期
             remote = self._live_remote(f)
-            part = remote + ".part"
-            ok, detail = self.smb.put(f, part)
+            # P8.6（2026-12-09 用户要求）：进行中镜像稳定名 = xxx.part.mp4
+            # （_live_remote 已含），以 .mp4 结尾故 NAS 客户端可直接打开
+            # 播放，且与终稿 xxx.mp4 显式区分。
+            # 上传暂存名：xxx.part.mp4.tmp —— put 到临时名再 rename 原子替换，
+            # NAS 客户端任意时刻看到的 xxx.part.mp4 都是完整 fMP4。
+            tmp = remote + ".tmp"
+            ok, detail = self.smb.put(f, tmp)
             if not ok:
                 self.log("live mirror put 失败 %s: %s（下周期重试）"
                          % (os.path.basename(f), detail))
@@ -458,12 +475,14 @@ class SyncService(object):
                 continue
             # P8.5 修复（2026-12-09 实测）：smbclient 4.7.6 的 rename **不
             # 覆盖**已存在目标（OBJECT_NAME_COLLISION）——第 2 个镜像周期起
-            # 永远撞上一周期留下的 final，镜像冻结在首版。先 del 旧 final
+            # 永远撞上一周期留下的旧版，镜像冻结在首版。先 del 旧目标
             # 再 rename 替换（NAS 侧毫秒级空窗，live 预览可接受）。
             st, _ = self.smb.stat(remote)
             if st and st[0] is not None:
                 self.smb.delete(remote)
-            ok2, detail2 = self.smb.rename(part, remote)
+            ok2, detail2 = self.smb.rename(tmp, remote)
+            if not ok2:
+                self.smb.delete(tmp)   # rename 失败：清掉 tmp，下周期整体重拷
             self._mirror_state[f] = (size, now)
             self.log("live mirror %s (%d B)%s"
                      % (os.path.basename(f), size,
@@ -480,20 +499,29 @@ class SyncService(object):
                 return
             cam = os.path.basename(os.path.dirname(os.path.dirname(lp)))
             date = os.path.basename(os.path.dirname(lp))
-            base = os.path.basename(lp)
-            remote = "%s/%s/%s/%s/%s" % (
+            base = os.path.basename(lp)              # 终稿 xxx.mp4
+            stem = (base[:-len(".mp4")]
+                    if base.endswith(".mp4") else base)
+            dirpref = "%s/%s/%s/%s/" % (
                 self.nas.get("target_dir", "petrel"),
                 self.ctrl.get("live_mirror_subdir", "live"),
-                cam, date, base)
-            st, _ = self.smb.stat(remote)
-            if st and st[0] is not None:
-                self.smb.delete(remote)
-            # 兜底删残留 .part（rename 失败期可能遗留）
-            stp, _ = self.smb.stat(remote + ".part")
-            if stp and stp[0] is not None:
-                self.smb.delete(remote + ".part")
-            if (st and st[0] is not None) or (stp and stp[0] is not None):
-                self.log("live mirror 已清理 %s" % remote)
+                cam, date)
+            # 需清理的 live 残留：
+            #  - xxx.part.mp4          当前 P8.6 稳定名（_live_remote 同源）
+            #  - xxx.part.mp4.tmp      put 成功但 rename 失败期遗留
+            #  - xxx.mp4               P8.6 改名前的旧稳定名（兼容清理）
+            #  - xxx.mp4.part.mp4      首次部署期双重扩展 bug 残留（过渡项）
+            removed = []
+            for name in (dirpref + stem + ".part.mp4",
+                         dirpref + stem + ".part.mp4.tmp",
+                         dirpref + base,
+                         dirpref + base + ".part.mp4"):
+                st, _ = self.smb.stat(name)
+                if st and st[0] is not None:
+                    self.smb.delete(name)
+                    removed.append(os.path.basename(name))
+            if removed:
+                self.log("live mirror 已清理 %s" % ", ".join(removed))
             self._mirror_state.pop(lp + ".incomplete", None)
         except Exception as e:
             self.log("live mirror 清理失败(忽略) %s: %r" % (

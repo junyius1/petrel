@@ -190,6 +190,7 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
          * （fps 虚高）、编码归零，旧字段全绿掩盖故障。这两个字段让故障
          * 在 stats 上显形，供 detector/ctrl/运维判断录像链路是否可用。 */
         uint64_t feed_fail = 0, enc_age_ms = 0, draw_ok = 0, draw_fail = 0;
+        uint64_t ts_ok = 0, ts_fail = 0;
         if (pipe) {
             hwpipe_stage_ms(pipe, &dec_ms, &rga_ms, &enc_ms);
             enc_frames = hwpipe_frames_encoded(pipe);
@@ -197,6 +198,8 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             feed_fail = hwpipe_feed_consec_fail(pipe);
             draw_ok = hwpipe_draw_ok(pipe);
             draw_fail = hwpipe_draw_fail(pipe);
+            ts_ok = hwpipe_ts_draw_ok(pipe);
+            ts_fail = hwpipe_ts_draw_fail(pipe);
             {
                 struct timespec mts;
                 clock_gettime(CLOCK_MONOTONIC, &mts);
@@ -217,7 +220,7 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             "\"frames_encoded\":%llu,\"frames_decoded_hw\":%llu,"
             "\"stage_ms\":{\"decode\":%.2f,\"rga\":%.2f,\"encode\":%.2f},"
             "\"boxes_active\":%d,\"pipeline\":\"%s\","
-              "\"feed_consec_fail\":%llu,\"last_encode_age_ms\":%llu,""\"draw_ok\":%llu,\"draw_fail\":%llu,\"pipeline_dead\":%s",
+                "\"feed_consec_fail\":%llu,\"last_encode_age_ms\":%llu,\"draw_ok\":%llu,\"draw_fail\":%llu,\"ts_draw_ok\":%llu,\"ts_draw_fail\":%llu,\"pipeline_dead\":%s",
             cam, running ? "true" : "false", status,
             (unsigned long long)cap->frames_captured,
             (unsigned long long)cap->frames_dropped,
@@ -235,7 +238,9 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             (unsigned long long)feed_fail,
             (unsigned long long)enc_age_ms,
             (unsigned long long)draw_ok,
-            (unsigned long long)draw_fail,
+              (unsigned long long)draw_fail,
+              (unsigned long long)ts_ok,
+              (unsigned long long)ts_fail,
             pipeline_dead ? "true" : "false");
         reply_json(cfd, PRT_STATS, 1, NULL, extra);
         break;

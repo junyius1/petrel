@@ -111,6 +111,15 @@ struct hwpipe {
     int have_latest;             /* down_bo 持有最近一帧未画框的 640x480 NV12 */
     uint64_t feed_consec_fail;   /* P8：连续 feed 失败（成功产出清零） */
     uint64_t last_encode_ms;     /* P8：最近编码出包时刻（monotonic ms） */
+
+    /* ---- P8.6 每帧左上角时间戳水印（RGA 硬件 blit，2026-12-09 用户要求） ----
+     * 每帧写入时刻（CLOCK_REALTIME，微秒精度）渲染进固定 RGBA 缓冲，
+     * RGA blit 到 NV12 左上角。固定缓冲零 alloc/free（同 strip 池，规避
+     * 本板 c_RkRgaFree 泄漏 fd）。5x7 点阵字体 x2 放大，白字。 */
+    bo_t ts_bo; int ts_fd;
+    uint32_t *ts_buf;
+    int ts_ready;
+    uint64_t ts_draw_ok, ts_draw_fail;
 };
 
 /* ---------- 解码 ---------- */
@@ -196,6 +205,92 @@ static int rga_strip_pool_init(hwpipe_t *p) {
     __clear_cache(p->strip_v.ptr, (char *)p->strip_v.ptr + p->strip_v.size);
     p->strip_ready = 1;
     return 0;
+}
+
+/* ---------- P8.6 时间戳水印 ----------
+ * 5x7 点阵字体（0-9 . :），每点 1 bit（高位=行首）。x2 放大后单字 10x14，
+ * 字距 12px，白字 0xFFFFFFFF，背景透明（alpha=0 不覆盖画面）。
+ * "2026-12-09 12:05:03.123456" = 26 字符 -> 26*12 = 312px 宽，两行（日期
+ * 上、时间+微秒下）放 320x36 RGBA 缓冲（x2 放大后 12px 字高 x2 行 + 边距）。
+ * 缓冲固定 320x40 RGBA（w 需 4 对齐=320，h 40）。 */
+#define TS_FONT_W 5
+#define TS_FONT_H 7
+static const uint8_t ts_font[14][7] = {
+    {0x78,0x84,0x84,0x84,0x84,0x84,0x78}, /* 0 */
+    {0x04,0x7C,0x04,0x04,0x04,0x04,0x78}, /* 1 */
+    {0x78,0x84,0x04,0x38,0x40,0x80,0xF8}, /* 2 */
+    {0x78,0x84,0x04,0x38,0x04,0x84,0x78}, /* 3 */
+    {0x20,0x60,0xA4,0xA4,0xFE,0x04,0x04}, /* 4 */
+    {0xF8,0x80,0xF8,0x04,0x04,0x84,0x78}, /* 5 */
+    {0x78,0x84,0x80,0xF8,0x84,0x84,0x78}, /* 6 */
+    {0xFC,0x84,0x04,0x08,0x10,0x20,0x20}, /* 7 */
+    {0x78,0x84,0x84,0x78,0x84,0x84,0x78}, /* 8 */
+    {0x78,0x84,0x84,0xF8,0x04,0x04,0x78}, /* 9 */
+    {0x00,0x00,0x18,0x18,0x00,0x00,0x00}, /* . */
+    {0x20,0x20,0x20,0x00,0x00,0x20,0x20}, /* :  (上下各点, 竖排) */
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, /* 空格占位 */
+    {0x00,0x80,0xC0,0xF8,0xC0,0x80,0x00}, /* - 横 */
+};
+#define TS_CHAR_COUNT 14
+#define TS_SCALE 2
+#define TS_CHAR_PITCH 12   /* 5*2 + 2 字距 */
+#define TS_LINE_H 16       /* 7*2 + 2 行距 */
+#define TS_BUF_W 320       /* 26 字符*12=312, 取 4 对齐 320 */
+#define TS_BUF_H 40        /* 2 行*16 + 边距, 4 对齐 */
+
+static void ts_render_char(uint32_t *dst, int dst_w, int x, int y, int ch, uint32_t color) {
+    const uint8_t *g = NULL;
+    int gi = ch - '0';
+    if (ch >= '0' && ch <= '9') g = ts_font[gi];
+    else if (ch == '.') g = ts_font[10];
+    else if (ch == ':') g = ts_font[11];
+    else if (ch == ' ') return;
+    else if (ch == '-') g = ts_font[13];
+    else return;
+    for (int row = 0; row < TS_FONT_H; row++) {
+        for (int col = 0; col < TS_FONT_W; col++) {
+            if (g[row] & (0x10 >> col)) {
+                for (int sy = 0; sy < TS_SCALE; sy++)
+                    for (int sx = 0; sx < TS_SCALE; sx++) {
+                        int px = x + col * TS_SCALE + sx;
+                        int py = y + row * TS_SCALE + sy;
+                        if (px >= 0 && px < dst_w && py >= 0)
+                            dst[py * dst_w + px] = color;
+                    }
+            }
+        }
+    }
+}
+
+/* 渲染时间戳文本（写入时刻，微秒）。buf 清零后逐字符写。返回 0 成功。 */
+static int ts_render(hwpipe_t *p, const char *txt) {
+    if (!p->ts_buf) return -1;
+    uint32_t *dst = p->ts_buf;
+    for (int i = 0; i < TS_BUF_W * TS_BUF_H; i++) dst[i] = 0;  /* 透明 */
+    const uint32_t white = 0xFFFFFFFFu;
+    int li = 0, col = 0;   /* 行 / 当行字符数 */
+    for (int i = 0; txt[i] && i < 64; i++) {
+        if (txt[i] == '\n') { li++; col = 0; continue; }
+        int x = 2 + col * TS_CHAR_PITCH;
+        if (x + 12 > TS_BUF_W || li > 1) break;
+        int y = 2 + li * TS_LINE_H;
+        ts_render_char(dst, TS_BUF_W, x, y, txt[i], white);
+        col++;
+    }
+    __clear_cache(p->ts_bo.ptr, (char *)p->ts_bo.ptr + p->ts_bo.size);
+    return 0;
+}
+
+static int ts_draw(hwpipe_t *p) {
+    if (!p->ts_ready) return -1;
+    rga_info_t si = {0}, di = {0};
+    si.fd = p->ts_fd; si.virAddr = p->ts_bo.ptr; si.mmuFlag = 1;
+    si.format = RK_FORMAT_RGBA_8888;
+    rga_set_rect(&si.rect, 0, 0, TS_BUF_W, TS_BUF_H, TS_BUF_W, TS_BUF_H, RK_FORMAT_RGBA_8888);
+    di.fd = p->nv12_fd; di.virAddr = p->nv12_bo.ptr; di.mmuFlag = 1;
+    di.format = RK_FORMAT_YCbCr_420_SP;
+    rga_set_rect(&di.rect, 0, 0, TS_BUF_W, TS_BUF_H, p->w, p->h, RK_FORMAT_YCbCr_420_SP);
+    return c_RkRgaBlit(&si, &di, NULL) == 0 ? 0 : -1;
 }
 
 static int rga_draw_strip(hwpipe_t *p, int ox, int oy, int ew, int eh) {
@@ -361,6 +456,16 @@ hwpipe_t *hwpipe_init(int w, int h, uint32_t box_color, int bitrate_kbps,
     if (rga_strip_pool_init(p) != 0)
         goto fail;
 
+    /* P8.6 时间戳水印缓冲（固定池，同 strip 防 fd 泄漏） */
+    if (c_RkRgaGetAllocBuffer(&p->ts_bo, TS_BUF_W, TS_BUF_H, 32) != 0)
+        goto fail;
+    c_RkRgaGetMmap(&p->ts_bo);
+    c_RkRgaGetBufferFd(&p->ts_bo, &p->ts_fd);
+    if (!p->ts_bo.ptr || p->ts_fd < 0)
+        goto fail;
+    p->ts_buf = (uint32_t *)p->ts_bo.ptr;
+    p->ts_ready = 1;
+
     /* 绿色自检（D5 风险兜底）——画 64x8 绿条 -> 读回像素断言
      * Y≈150/U≈44/V≈21（NV12 chroma 行宽 w/2、UV 交错）。
      * 注意：必须在 MPP 编码器 import nv12_fd 之前做（import 后读回全 0）。 */
@@ -488,6 +593,8 @@ void hwpipe_uninit(hwpipe_t *p) {
     if (p->strip_h.fd >= 0) c_RkRgaFree(&p->strip_h);
     if (p->strip_v.ptr) c_RkRgaUnmap(&p->strip_v);
     if (p->strip_v.fd >= 0) c_RkRgaFree(&p->strip_v);
+    if (p->ts_bo.ptr) c_RkRgaUnmap(&p->ts_bo);
+    if (p->ts_fd >= 0) c_RkRgaFree(&p->ts_bo);
     c_RkRgaDeInit();
     free(p->slot);
     free(p);
@@ -508,6 +615,26 @@ int hwpipe_feed(hwpipe_t *p, const uint8_t *mjpg, size_t mjpg_sz) {
              * （640x480 纯缩放 ~0.3ms，不占 RGA 关键路径）。 */
             if (rga_downscale_nv12(p) == 0)
                 p->have_latest = 1;
+            /* P8.6：每帧左上角时间戳（写入时刻，CLOCK_REALTIME 微秒）。
+             * 此刻 = RGA csc 刚把本帧 NV16 转成 NV12、尚未画框；
+             * 时间戳在降采样之后画 -> detector 的 clean 帧（down_bo）
+             * 不含水印。格式: "YYYY-MM-DD\nHH:MM:SS.ffffff" 两行。 */
+            if (p->ts_ready) {
+                struct timespec tw;
+                clock_gettime(CLOCK_REALTIME, &tw);
+                struct tm tmv;
+                localtime_r(&tw.tv_sec, &tmv);
+                char ts_txt[64];
+                snprintf(ts_txt, sizeof ts_txt,
+                         "%04d-%02d-%02d\n%02d:%02d:%02d.%06lld",
+                         tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                         tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
+                         (long long)tw.tv_nsec / 1000);
+                if (ts_render(p, ts_txt) == 0 && ts_draw(p) == 0)
+                    p->ts_draw_ok++;
+                else
+                    p->ts_draw_fail++;
+            }
             double t1 = now_ms();
             uint64_t nowm = (uint64_t)t1;
             for (int i = 0; i < p->nboxes; i++) {
@@ -600,6 +727,9 @@ uint64_t hwpipe_last_encode_ms(const hwpipe_t *p) { return p ? p->last_encode_ms
 
 uint64_t hwpipe_draw_ok(const hwpipe_t *p) { return p ? p->draw_ok : 0; }
 uint64_t hwpipe_draw_fail(const hwpipe_t *p) { return p ? p->draw_fail : 0; }
+
+uint64_t hwpipe_ts_draw_ok(const hwpipe_t *p) { return p ? p->ts_draw_ok : 0; }
+uint64_t hwpipe_ts_draw_fail(const hwpipe_t *p) { return p ? p->ts_draw_fail : 0; }
 
 
 void hwpipe_stage_ms(const hwpipe_t *p, double *dec, double *rga, double *enc) {

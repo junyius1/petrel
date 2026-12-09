@@ -74,5 +74,7 @@ uint64_t hwpipe_feed_consec_fail(const hwpipe_t *p);
 uint64_t hwpipe_last_encode_ms(const hwpipe_t *p);
 uint64_t hwpipe_draw_ok(const hwpipe_t *p);
 uint64_t hwpipe_draw_fail(const hwpipe_t *p);
+uint64_t hwpipe_ts_draw_ok(const hwpipe_t *p);
+uint64_t hwpipe_ts_draw_fail(const hwpipe_t *p);
 
 #endif
