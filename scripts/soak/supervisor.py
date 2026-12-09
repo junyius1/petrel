@@ -59,16 +59,50 @@ def log(msg):
     sys.stdout.flush()
 
 
+def pid_state(pid):
+    """Read /proc/<pid>/stat state char of the (group-leader) main thread.
+    'Z' = zombie (dead, awaiting reap); None = /proc entry gone.
+    R/S/D = main thread alive (D may be transient kernel work)."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            data = f.read()
+        # state is field 3, after the last ')' (comm may contain spaces).
+        return data.rsplit(")", 1)[1].split()[0]
+    except (IOError, OSError, IndexError, ValueError):
+        return None
+
+
+def main_thread_exiting(pid):
+    """True if the main thread is in the middle of exit processing
+    (wchan contains do_exit / exit). 12/8 实证的卡死形态：主线程停在
+    do_exit（MPP 工作线程未退出，do_exit 等待线程组收尾）-> 进程对父进程
+    wait 永不返回；此时主线程状态为 D（非 Z，Z 可被立即 reap）。
+    健康进程主线程永远不会处于 do_exit（若短暂出现，微秒级即完成）。"""
+    try:
+        with open("/proc/%d/wchan" % pid) as f:
+            w = f.read().strip()
+    except (IOError, OSError):
+        return False
+    return "do_exit" in w or w.startswith("exit_")
+
+
 def run(name, cmd, cwd):
     state = {"pid": None, "restarts": 0, "started_ts": time.time()}
     wstate(name, **state)
     logf = open(os.path.join(SOAK, "log_%s.log" % name), "a")
-    # P8.2: 组件退出等待上限（秒）。长稳实证（2026-12-08 轮）：pipe 主线程
-    # _exit 后 MPP 内部 2 个工作线程卡 futex_wait 不退出 -> 进程 do_exit 卡在
-    # "半退出"成僵尸（14h），阻塞 proc.wait() 使该路无人重启。MPP 是厂商库、
-    # 线程生命周期不可控，唯一可靠恢复是 SIGKILL（内核杀全部线程）。等待上限
-    # 内正常退出走原路径；超时则强杀后重新等待，确保 run() 永不永久阻塞。
-    WAIT_TIMEOUT = 20
+    # P8.2（2026-12-08 长稳缺陷）：退出等待循环。
+    # 实证缺陷：pipe 主线程 _exit 后 MPP 1.4.0 内部 2 个工作线程卡
+    # futex_wait 不退出，do_exit 需等全部线程 -> 进程主线程成僵尸
+    # (Z) 14h 无法 reap，阻塞 proc.wait()，该路无人重启。
+    # 判据（2026-12-09 修正）：wait 超时本身**不代表**故障——长稳组件
+    # 健康运行数小时。强杀判据（满足其一）：
+    #   a) 主线程状态 Z（已死待 reap 却未被回收）；
+    #   b) 主线程状态 D 且 wchan 在 do_exit/exit_*（停在退出处理中，
+    #      线程组收尾被卡死工作线程拖住——12/8 实证形态）。
+    # 健康进程主线程 R/S 或短暂 D（wchan 为 futex/poll 等），永不触发。
+    # 触发后 SIGKILL（内核杀整个线程组，含卡死的 MPP 线程）-> 重等 reap
+    # -> 3s 后重启。
+    WAIT_POLL = 2
     while time.time() < END_TS:
         proc = subprocess.Popen(cmd, cwd=cwd, env=ENV,
                                 stdout=logf, stderr=subprocess.STDOUT)
@@ -77,29 +111,27 @@ def run(name, cmd, cwd):
         state["started_ts"] = time.time()
         wstate(name, **state)
         log("%s start (run #%d) pid=%d" % (name, state["restarts"], proc.pid))
-        waited = 0
         forced = False
         while True:
             try:
-                rc = proc.wait(timeout=WAIT_TIMEOUT)
+                rc = proc.wait(timeout=WAIT_POLL)
                 break
             except subprocess.TimeoutExpired:
-                waited += WAIT_TIMEOUT
-                if not forced:
-                    log("%s: not exited in %ds (suspect stuck worker threads, "
-                        "e.g. MPP) -> SIGKILL" % (name, waited))
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    forced = True
-                # 强杀后继续等 reap；再给 2 个超时周期，仍不 reap 则放弃本
-                # 次等待（僵尸由父 supervisor 最终回收），不阻塞重启。
-                if forced and waited >= WAIT_TIMEOUT * 3:
-                    log("%s: still unreaped after SIGKILL, skipping wait "
-                        "(restart anyway)" % name)
-                    rc = -9
-                    break
+                st = pid_state(proc.pid)
+                if st == "Z" or (st == "D" and main_thread_exiting(proc.pid)):
+                    if not forced:
+                        log("%s: pid=%d main thread Z (do_exit stuck, MPP "
+                            "worker threads not exited) -> SIGKILL"
+                            % (name, proc.pid))
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        forced = True
+                    # else: already killed, keep waiting for reap
+                # st in R/S/D/... : healthy long-running component; wait on.
+                # st is None: /proc gone (reaped between poll and wait);
+                # next wait() tick returns.
         log("%s exit code=%d (run #%d)%s"
             % (name, rc, state["restarts"], " [forced-kill]" if forced else ""))
         state["pid"] = None
