@@ -63,6 +63,9 @@ DEFAULTS = {
              "storage_used_pct": 90,   # 或 使用率高于此值告警
              "verify_readback": True,  # SHA 回读验证（默认开；可关=只验 size）
              "local_retention": "delete",   # delete | keep
+             "live_mirror_enabled": False,  # P8.5: 活动录像 .incomplete 实时镜像到 NAS live/（默认关）
+             "live_mirror_interval_sec": 30, # 镜像周期（文件增长才重拷；整包重拷，smbclient 无断点续传）
+             "live_mirror_subdir": "live",   # NAS 远端镜像子目录
             "file_age_guard_sec": 10},  # 只同步 mtime 超过此秒数的文件（避开 pipe finalize 竞态）
     "ntfy": {"enabled": False, "url": "", "topic": "",
              "dedup_window_sec": 300, "min_interval_sec": 30,
@@ -203,6 +206,8 @@ class SyncService(object):
         self.nas_ok = False
         self.nas_down_since = 0
         self.q = SyncQueue(os.path.expanduser(self.ctrl["db"]), log)
+        # P8.5 live 镜像游标：local .incomplete 路径 -> (上次镜像 size, 时间戳)
+        self._mirror_state = {}
 
     # ---------- NAS 连接
     def _connect_nas(self):
@@ -307,6 +312,7 @@ class SyncService(object):
     def _finish(self, t, verified):
         """远端已验证通过 -> SYNCED + 删本地（铁律满足）。"""
         self.q.set_state(t["id"], SQ_SYNCED)
+        self._cleanup_live_mirror(t)
         if self.ctrl["local_retention"] == "delete":
             try:
                 os.remove(t["local_path"])
@@ -392,6 +398,94 @@ class SyncService(object):
                                           t["local_path"].rsplit("/", 1)[-1],
                                           error), priority=4)
 
+    # ---------- P8.5 live 镜像（2026-12-09 用户要求：边录边同步 NAS）
+    def _live_remote(self, local_inc):
+        """本地 .incomplete 全路径 -> NAS live/ 镜像远端路径（去 .incomplete）。"""
+        base = os.path.basename(local_inc)
+        cam = os.path.basename(os.path.dirname(os.path.dirname(local_inc)))
+        date = os.path.basename(os.path.dirname(local_inc))
+        outname = base[:-len(".incomplete")]
+        return "%s/%s/%s/%s/%s" % (
+            self.nas.get("target_dir", "petrel"),
+            self.ctrl.get("live_mirror_subdir", "live"),
+            cam, date, outname)
+
+    def mirror_live(self):
+        """活动录像 .incomplete 周期性整包重拷到 NAS live/ 子目录。
+
+        碎片化 MP4（moof+mdat 独立片段）任何时刻都可播放（P8.5 实证：正在
+        录的 518MB 文件抽帧正常），NAS 侧即可回看正在发生的事件。
+        - 整包重拷（smbclient 无断点续传），仅当文件自上次镜像**增长**且
+          距上次 >= interval 才拷；拷到 .part 再 rename（原子，避免 NAS 侧
+          读到半写文件）。
+        - 纯旁路：不删/不改本地、不进主同步队列、失败只记日志下周期再来。
+        - 写者（pipe）与拷贝者并发：拷的是增长中的文件，尾部可能有未写完的
+          片段；fMP4 已完成的片段仍可播，尾部至多花屏——live 预览可接受。
+        """
+        if not self.ctrl.get("live_mirror_enabled", False):
+            return
+        interval = self.ctrl.get("live_mirror_interval_sec", 30)
+        if not os.path.isdir(self.rec_dir):
+            return
+        now = time.time()
+        # 清理已 finalize/删除的游标
+        for k in list(self._mirror_state.keys()):
+            if not os.path.exists(k):
+                del self._mirror_state[k]
+        for f in glob.glob(os.path.join(self.rec_dir, "*", "*",
+                                        "*.mp4.incomplete")):
+            if not f.endswith(".mp4.incomplete"):
+                continue
+            try:
+                size = os.path.getsize(f)
+            except OSError:
+                continue
+            if size == 0:
+                continue
+            prev = self._mirror_state.get(f)
+            if prev is not None:
+                if size <= prev[0]:
+                    continue   # 无新增数据
+                if (now - prev[1]) < interval:
+                    continue   # 未到周期
+            remote = self._live_remote(f)
+            part = remote + ".part"
+            ok, detail = self.smb.put(f, part)
+            if not ok:
+                self.log("live mirror put 失败 %s: %s（下周期重试）"
+                         % (os.path.basename(f), detail))
+                self._mirror_state[f] = (size, now)
+                continue
+            ok2, _ = self.smb.rename(part, remote)
+            self._mirror_state[f] = (size, now)
+            self.log("live mirror %s (%d B)%s"
+                     % (os.path.basename(f), size,
+                        "" if ok2 else "（rename 失败，下周期重拷）"))
+
+    def _cleanup_live_mirror(self, t):
+        """终稿 SYNCED 后删 live 镜像（被终稿取代）。best-effort，失败不影响 SYNCED。"""
+        if not self.ctrl.get("live_mirror_enabled", False):
+            return
+        try:
+            lp = t["local_path"]
+            if not lp.endswith(".mp4"):
+                return
+            cam = os.path.basename(os.path.dirname(os.path.dirname(lp)))
+            date = os.path.basename(os.path.dirname(lp))
+            base = os.path.basename(lp)
+            remote = "%s/%s/%s/%s/%s" % (
+                self.nas.get("target_dir", "petrel"),
+                self.ctrl.get("live_mirror_subdir", "live"),
+                cam, date, base)
+            st, _ = self.smb.stat(remote)
+            if st and st[0] is not None:
+                self.smb.delete(remote)
+                self.log("live mirror 已清理 %s" % remote)
+            self._mirror_state.pop(lp + ".incomplete", None)
+        except Exception as e:
+            self.log("live mirror 清理失败(忽略) %s: %r" % (
+                t["local_path"], e))
+
     # ---------- 存储监控
     def check_storage(self):
         try:
@@ -415,6 +509,8 @@ class SyncService(object):
         self.scan()
         if not self._connect_nas():
             return
+        # P8.5 live 镜像（NAS 已连接）
+        self.mirror_live()
         # 积压告警
         pc = self.q.pending_count()
         if pc >= self.ctrl["backlog_alert"]:

@@ -40,6 +40,12 @@ ctrl:
   backlog_alert: 3
   storage_warn_gb: 1.0
   storage_used_pct: 90
-  verify_readback: true
+  # P8.5（2026-12-09 用户要求）：连续同步模式
+  verify_readback: false          # 终稿只做 size 校验（不做 SHA 回读）：
+                                  # 不通过 -> 本地保留 + 指数退避重传（10s→300s 封顶）
+                                  # + 积压 ntfy 告警；本地磁盘为兜底
   local_retention: delete
+  live_mirror_enabled: true       # 活动录像边录边镜像到 NAS live/（每 30s 整包）
+  live_mirror_interval_sec: 30
+  live_mirror_subdir: live
   file_age_guard_sec: 10

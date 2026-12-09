@@ -77,17 +77,14 @@ detector:
         - [590, 360, 640, 480]
 
   poll_interval_ms: 250                 # 检测器拉帧间隔（2–5 fps 自节流）
-    # RKNN init 看门狗（P8.2）：Detector() 超此秒数未完成 -> ntfy + exit(1)
-    # 重启。RKNN init 经 npu_transfer_proxy 传数据（recv 无超时），proxy 失能
-    # 时实测永久挂起且无自愈（2026-12-09 长稳实证）。
-    init_timeout_sec: 60
-    infer_watchdog_sec: 15                # NPU 推理看门狗（P8）：infer 超此秒数不返回
-                                          # -> ntfy 告警 + 进程 exit(1) 由 systemd 重启。
-                                          # 长稳实证 RKNN 驱动挂死后 infer 永久阻塞且
-                                          # SIGTERM 杀不掉，看门狗是唯一自恢复路径。
-    rss_limit_mb: 300                     # detector RSS 水位守护（P8）：VmRSS 超此值
-                                          # 自退(1) 由 supervisor/systemd 重启回收
-                                          # （RKNN 内存缓涨缓解，根因 V2 排查）。
+  init_timeout_sec: 60                  # RKNN init 看门狗（P8.2）：Detector() 超此秒数
+                                        # 未完成 -> ntfy + exit(1) 重启。init 经
+                                        # npu_transfer_proxy 传数据（recv 无超时），
+                                        # proxy 失能时实测永久挂死无自愈（12-09 长稳实证）
+  infer_watchdog_sec: 15                # NPU 推理看门狗（P8）：infer 超此秒数不返回
+                                        # -> ntfy 告警 + 进程 exit(1) 由 systemd 重启
+  rss_limit_mb: 300                     # detector RSS 水位守护（P8）：VmRSS 超此值自退
+                                        # 重启回收（RKNN 内存缓涨缓解，根因 V2 排查）
   npu:
     transfer_proxy_socket: /dev/socket/ntb   # npu_transfer_proxy（firefly 驱动包提供）
     rpath: /usr/lib
@@ -119,8 +116,15 @@ ctrl:
   backlog_alert: 3                      # 待同步积压达到此数告警
   storage_warn_gb: 1.0                  # 录像盘剩余低于此值告警
   storage_used_pct: 90
-  verify_readback: true                 # SHA-256 远端回读校验（铁律：校验通过前不删本地）
+  verify_readback: true                 # true=SHA-256 远端回读校验；false=只验 size
+                                        # （P8.5 连续同步模式；size 不通过不删本地，
+                                        # 按退避重传）
   local_retention: delete               # delete=SYNCED 后删本地 | keep=保留
+  live_mirror_enabled: false            # P8.5: 活动录像 .incomplete 实时镜像到 NAS
+                                        # live/（边录边传，NAS 可实时回看；碎片化
+                                        # MP4 任何时刻可播；纯旁路不影响主队列）
+  live_mirror_interval_sec: 30          # 镜像周期（文件增长才重拷，整包重拷）
+  live_mirror_subdir: live              # NAS 远端镜像子目录（终稿同步后自动清理）
   file_age_guard_sec: 10                # 只同步 mtime 超过此秒数的文件（避开 pipe
                                         # 录制收尾的极短竞态窗口；P6 A14 实测后加）
 
