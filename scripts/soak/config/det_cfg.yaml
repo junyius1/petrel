@@ -1,0 +1,45 @@
+# Petrel soak 模式 — detector/ctrl 完整配置（PyYAML）。
+# 部署到设备 /tmp/petrel-build/det_cfg.yaml（supervisor CFG 指向此）。
+# NAS 连接参数（ip/smb_share/smb_path/用户名密码）在 credentials.local.yaml
+# 的 nas 段，ctrl 启动时自动合并（已有值优先）。
+detector:
+  model: /tmp/petrel-build/yolov5n_640x480.rknn
+  input_width: 640
+  input_height: 480
+  target_classes: [person]
+  conf_threshold: 0.50
+  conf_threshold_nir: 0.45
+  box_filter:
+    zones: []
+    nir:
+      zones:
+        - [590, 360, 640, 480]
+  poll_interval_ms: 250
+  init_timeout_sec: 60
+  infer_watchdog_sec: 15
+  rss_limit_mb: 300
+  npu:
+    rpath: /usr/lib
+event:
+  no_person_timeout_sec: 15
+  min_event_sec: 3
+ntfy:
+  enabled: true
+  url: http://127.0.0.1:8080
+  topic: petrel-nvr
+  dedup_window_sec: 60
+  min_interval_sec: 30
+  max_retries: 3
+recording:
+  dir: /tmp/petrel-build/recs
+ctrl:
+  db: /tmp/petrel-build/ctrl/sync_queue.db
+  poll_sec: 5
+  retry_base_sec: 10
+  retry_max_sec: 300
+  backlog_alert: 3
+  storage_warn_gb: 1.0
+  storage_used_pct: 90
+  verify_readback: true
+  local_retention: delete
+  file_age_guard_sec: 10

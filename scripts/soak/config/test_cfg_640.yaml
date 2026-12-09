@@ -1,0 +1,27 @@
+# Petrel soak 模式 — pipe 配置（cconfig 2 空格缩进，最多 4 级，值不带引号）。
+# 部署到设备 /tmp/petrel-build/test_cfg_640.yaml（supervisor PCFG 指向此）。
+# 参数与 config/config.example.yaml 一致，仅路径为 soak /tmp 布局。
+cameras:
+  rgb:
+    v4l2_by_id: /dev/v4l/by-id/usb-C-ASPIRE_EP17WD_RGB_ASPIRE2105280141-video-index0
+    controls:
+      0x009a0903: 0
+  nir:
+    v4l2_by_id: /dev/v4l/by-id/usb-C-ASPIRE_EP17LM_NIR_ASPIREIR2105280141-video-index0
+    controls:
+      0x009a0903: 0
+capture:
+  width: 640
+  height: 480
+  fps: 30
+  frame_queue: 8
+  reconnect_interval_sec: 2
+  watchdog_sec: 5
+pipeline:
+  box_color_word: 0xff2c9615
+  box_ttl_ms: 1000
+  encode:
+    bitrate_kbps: 2000
+    fps: 30
+recording:
+  dir: /tmp/petrel-build/recs
