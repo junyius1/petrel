@@ -492,10 +492,13 @@ def run_live(cam, cfg_path, stop_evt, log):
     n_det = 0
     t_last_report = time.time()
     t_last_rss = time.time()
+    # P8.4（缺陷 #4）：frame-stale 状态（pipe 拒绝过期帧时的日志节流）
+    stale = {"active": False, "last_log": 0.0}
     while not stop_evt.is_set():
         t0 = time.time()
         try:
             nv12 = client.request_frame(DET_W, DET_H)
+            stale["active"] = False
             img = nv12_to_rgb(nv12, DET_W, DET_H)
             boxes, run_us = watchdog.run(img)
             vboxes = det.to_video(boxes, DET_W, DET_H)
@@ -519,7 +522,36 @@ def run_live(cam, cfg_path, stop_evt, log):
                     % (len(req), top["x"], top["y"], top["w"], top["h"],
                        run_us / 1000.0))
         except PipeError as e:
-            log("pipe unavailable: %s (retry; 状态机不动作)" % e)
+            # P8.4（缺陷 #4，2026-12-09 实证）：pipe 帧龄超看门狗拒绝
+            # REQUEST_FRAME（"frame stale"）= 相机流已死。旧行为"状态机
+            # 不动作"-> 死帧上最后一次 person 永不清除 -> 事件永不结束、
+            # 录像永不 finalize（21min 幽灵识人实证）。现在：清框 + 状态机
+            # 按"无人"推进（15s 无人超时后 stop_rec -> 事件正常收尾落盘
+            # 同步）；日志节流（进入时 1 条 + 每 60s 1 条）。
+            if "frame stale" in e.msg:
+                if not stale["active"]:
+                    stale["active"] = True
+                    stale["last_log"] = time.time()
+                    log("frame stale: %s -> 按无人处理, 事件将正常收尾"
+                        % e.msg)
+                elif time.time() - stale["last_log"] > 60:
+                    stale["last_log"] = time.time()
+                    log("frame stale continues (相机流仍断) -> 保持无人")
+                try:
+                    client.call(proto.PRT_SET_BOXES,
+                                {"boxes": [], "ttl_ms": 0})
+                except Exception:
+                    pass
+                actions = sm.on_detection(False)
+                if actions:
+                    if any(a == "start_rec" for a, _ in actions):
+                        t_ev_start = time.time()
+                    do_actions(client, actions, log)
+                    for a, arg in actions:
+                        notify_event(notifier, a, arg, cam, [],
+                                     t_ev_start, log)
+            else:
+                log("pipe unavailable: %s (retry; 状态机不动作)" % e)
         except Exception as e:
             log("cycle error: %r (retry)" % e)
         # P8 RSS 守护：每 5s 查一次（比 pipe 的 5s deadwatch 同频）

@@ -276,6 +276,21 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             reply_json(cfd, PRT_REQUEST_FRAME, 0, "only 640x480 supported", NULL);
             break;
         }
+        /* P8.4（2026-12-09 缺陷 #4）：拒绝过期帧。相机断流（USB 掉线/
+         * udev by-id 符号链接丢失，实测 21min 盲区）时，hwpipe 缓存的
+         * "最后一帧"会一直被返回，detector 对死帧"幽灵识人"（200 条
+         * 日志坐标 100% 相同）-> 事件永不结束、录像永不 finalize。
+         * 判据与主循环重连看门狗同阈值：fd<0（未打开）、age<0（尚无
+         * 帧）、age>watchdog_ms（帧过期）均拒绝，错误串含 "frame stale"
+         * 供 detector 识别（detector 侧容错 10s 后按"无人"收尾事件）。 */
+        long fage = v4l2_cap_last_frame_age_ms(cap);
+        if (cap->fd < 0 || fage < 0 || fage > cap->watchdog_ms) {
+            char ferr[96];
+            snprintf(ferr, sizeof ferr, "frame stale: age=%ldms fd=%d",
+                     fage, (int)cap->fd);
+            reply_json(cfd, PRT_REQUEST_FRAME, 0, ferr, NULL);
+            break;
+        }
         static uint8_t nv12_buf[640 * 480 * 3 / 2];
         if (hwpipe_latest_nv12(pipe, nv12_buf, sizeof nv12_buf) != 0) {
             reply_json(cfd, PRT_REQUEST_FRAME, 0, "no frame yet", NULL);
