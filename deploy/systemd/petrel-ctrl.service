@@ -1,8 +1,8 @@
 [Unit]
 Description=Petrel NVR — NAS SMB sync service + storage monitor + system alerts
 Documentation=file:/opt/petrel/ARCHITECTURE.md
-Wants=network-online.target
-After=network-online.target local-fs.target
+Wants=network-online.target petrel-time-sync.service
+After=network-online.target local-fs.target petrel-time-sync.service
 # 单进程（P5）：扫描 recordings 已完成 .mp4 -> SQLite 持久队列 ->
 # smbclient 上传 .part -> size/SHA-256 回读校验 -> 原子 rename -> 删本地。
 # 铁律：远端正式文件验证通过前绝不删本地；NAS 不可用退避重试，恢复自动续传。

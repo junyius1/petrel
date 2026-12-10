@@ -1,8 +1,8 @@
 [Unit]
 Description=Petrel NVR — video pipeline (NIR camera)
 Documentation=file:/opt/petrel/ARCHITECTURE.md
-Wants=npu-S11.service
-After=network.target local-fs.target npu-S11.service
+Wants=npu-S11.service petrel-time-sync.service
+After=network.target local-fs.target npu-S11.service petrel-time-sync.service
 
 [Service]
 Type=simple

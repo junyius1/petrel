@@ -77,9 +77,9 @@ def main():
              "&& cp -r $S/src/detector $I/src/detector "
              "&& cp -r $S/src/ctrl $I/src/ctrl "
              "&& cp -r $S/src/common $I/src/common "
-             "&& cp -r $S/config $I/config "
              "&& cp $S/scripts/soak/supervisor.py $S/scripts/soak/sampler.py $I/ "
              "&& cp $S/scripts/soak/config/det_cfg.yaml $S/scripts/soak/config/test_cfg_640.yaml $I/ "
+             "&& cp $S/config/config.example.yaml $I/config/ "
              "&& find $I -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null; "
              "ls $I/src/detector/live.py $I/src/ctrl/main.py $I/det_cfg.yaml && md5sum $I/src/detector/live.py",
              expect=lambda o, c: "live.py" in o and "main.py" in o)

@@ -1,7 +1,8 @@
 [Unit]
 Description=Petrel NVR — self-hosted ntfy notification server (LAN, port 8080)
 Documentation=https://docs.ntfy.sh/
-After=network.target
+After=network.target petrel-time-sync.service
+Wants=petrel-time-sync.service
 
 # 自托管 ntfy（P8.1 决策）：替代公共 ntfy.sh——免费版有每日消息配额
 # （实测约 500 条/天/IP，长稳期 detector 事件风暴即撞墙 429），且事件
