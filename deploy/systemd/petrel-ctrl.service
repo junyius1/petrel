@@ -11,6 +11,10 @@ After=network-online.target local-fs.target
 
 [Service]
 Type=simple
+# 以 firefly 运行（P9，2026-12-10）：credentials.local.yaml 为 600 firefly 属主，
+# root 运行虽可读，但与 soak 运行态/文件属主一致性要求一致。
+User=firefly
+Group=firefly
 ExecStart=/usr/bin/python3 /opt/petrel/src/ctrl/main.py --config /opt/petrel/config/config.local.yaml
 Restart=always
 RestartSec=3

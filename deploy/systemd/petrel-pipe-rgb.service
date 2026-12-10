@@ -6,6 +6,11 @@ After=network.target local-fs.target npu-S11.service
 
 [Service]
 Type=simple
+# 以 firefly 运行（P9，2026-12-10）：与 soak 实测运行态一致。
+# /run/petrel 不用 RuntimeDirectory（systemd 会在 stop 时删目录，殃及另一路
+# pipe 的 socket）；由 main.c 的 mkdir(EEXIST 容忍) 以 firefly 身份自建。
+User=firefly
+Group=firefly
 ExecStart=/opt/petrel/bin/petrel-pipe --cam rgb --config /opt/petrel/config/config.local.yaml
 Restart=always
 RestartSec=2

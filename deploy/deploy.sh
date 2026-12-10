@@ -51,6 +51,19 @@ put_file() {
   if [ "$LOCAL" -eq 1 ]; then mkdir -p "$(dirname "$2")"; cp "$1" "$2";
   else scp "$1" "$HOST":"$2"; fi
 }
+# sudo 感知（P9，2026-12-10）：firefly 账户 NOPASSWD sudo 时用 `sudo -n`，
+# 否则要求 root 会话。chown/systemctl/useradd 等提权命令统一走 $SUDO。
+if run "sudo -n true 2>/dev/null"; then
+  SUDO="sudo -n"
+elif run "[ \$(id -u) = 0 ] 2>/dev/null"; then
+  SUDO=""
+else
+  echo '错误: 设备无 NOPASSWD sudo 且非 root，无法提权'; exit 1
+fi
+# 提权执行（无 sudo 需求时原样跑）
+srun() {
+  if [ -n "$SUDO" ]; then run "$SUDO $1"; else run "$1"; fi
+}
 
 # ---------------------------------------------------------------- 停止/卸载
 if [ "$ACTION" = "stop" ]; then
@@ -69,7 +82,10 @@ run "command -v cmake >/dev/null || { echo '缺 cmake（构建 petrel-pipe）'; 
 run "command -v ffmpeg >/dev/null || { echo '缺 ffmpeg（录像 mux）'; exit 1; }"
 run "command -v smbclient >/dev/null || { echo '缺 smbclient（NAS 同步）'; exit 1; }"
 run "command -v python3 >/dev/null || { echo '缺 python3'; exit 1; }"
-run "ls /usr/lib/librknn_api.so >/dev/null 2>&1 || { echo '缺 librknn_api.so（NPU 驱动包）'; exit 1; }"
+# librknn_api.so 软检查（P9，2026-12-10）：本设备它不在 /usr/lib 而在
+# firefly 用户 rknnlite site-packages（rknn_bind 有 4 路硬编码候选含该路径，
+# 实测可加载）；原硬检查会误杀部署，降为告警。
+run "ls /usr/lib/librknn_api.so >/dev/null 2>&1 || $SUDO find / -name 'librknn_api.so' -not -path '/proc/*' 2>/dev/null | grep -q . || echo '警告: 未找到 librknn_api.so（detector 将尝试 rknnlite site-packages 候选路径）'"
 run "systemctl is-active npu-S11 >/dev/null 2>&1 || { echo 'npu-S11 未激活（RK1808 不可用）'; exit 1; }"
 run "ls /dev/v4l/by-id/usb-C-ASPIRE_EP17WD_RGB_*-video-index0 >/dev/null 2>&1 || { echo 'RGB by-id 缺失'; exit 1; }"
 run "ls /dev/v4l/by-id/usb-C-ASPIRE_EP17LM_NIR_*-video-index0 >/dev/null 2>&1 || { echo 'NIR by-id 缺失'; exit 1; }"
@@ -129,7 +145,8 @@ else
   run "test -f $INSTALL/credentials.local.yaml" \
     || { echo "错误：设备缺 $INSTALL/credentials.local.yaml（用 --creds 提供）"; exit 1; }
 fi
-run "chmod 600 $INSTALL/credentials.local.yaml && chown firefly:firefly $INSTALL/credentials.local.yaml"
+run "chmod 600 $INSTALL/credentials.local.yaml"
+srun "chown firefly:firefly $INSTALL/credentials.local.yaml"
 run "grep -q 'smb_username:' $INSTALL/credentials.local.yaml && grep -q 'smb_password:' $INSTALL/credentials.local.yaml" \
   || { echo "错误：credentials 缺 nas.smb_username / smb_password"; exit 1; }
 
@@ -150,11 +167,11 @@ if ! run "test -x /usr/local/bin/ntfy"; then
   echo "    下载 ntfy v$NTFY_VER (Linux arm64)..."
   run "cd /tmp && curl -sL --retry 2 --max-time 180 -o ntfy.tar.gz \
        https://github.com/binwiederhier/ntfy/releases/download/v$NTFY_VER/ntfy_${NTFY_VER}_linux_arm64.tar.gz \
-       && tar xzf ntfy.tar.gz && sudo install -m 755 ntfy_${NTFY_VER}_linux_arm64/ntfy /usr/local/bin/ntfy \
+       && tar xzf ntfy.tar.gz && $SUDO install -m 755 ntfy_${NTFY_VER}_linux_arm64/ntfy /usr/local/bin/ntfy \
        && rm -rf /tmp/ntfy.tar.gz /tmp/ntfy_${NTFY_VER}_linux_arm64"
   run "/usr/local/bin/ntfy --version | head -1"
 fi
-run "id ntfy >/dev/null 2>&1 || sudo useradd -r -s /usr/sbin/nologin -d /var/lib/ntfy -m ntfy"
+run "id ntfy >/dev/null 2>&1 || $SUDO useradd -r -s /usr/sbin/nologin -d /var/lib/ntfy -m ntfy"
 
 # systemd 单元
 for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
@@ -168,7 +185,9 @@ run "systemctl daemon-reload"
 for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
   run "systemctl enable $u"
 done
-run "mkdir -p /run/petrel && chown firefly:firefly /run/petrel"
+# /run/petrel（tmpfs）由 pipe main.c / ctrl smb_sync 以 firefly 身份自建（P9：
+# 单位不带 RuntimeDirectory，避免 systemd 在 stop 时清目录殃及在跑的 socket）
+run "mkdir -p /run/petrel 2>/dev/null || true"
 for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
   run "systemctl restart $u"
 done

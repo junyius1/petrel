@@ -1,6 +1,7 @@
 # Petrel soak 模式 — pipe 配置（cconfig 2 空格缩进，最多 4 级，值不带引号）。
-# 部署到设备 /tmp/petrel-build/test_cfg_640.yaml（supervisor PCFG 指向此）。
-# 参数与 config/config.example.yaml 一致，仅路径为 soak /tmp 布局。
+# 部署到设备 /opt/petrel/test_cfg_640.yaml（supervisor PCFG 指向此；
+# P9 2026-12-10：从 /tmp/petrel-build 迁到持久化生产布局）。
+# 参数与 config/config.example.yaml 一致，仅路径为生产布局。
 cameras:
   rgb:
     v4l2_by_id: /dev/v4l/by-id/usb-C-ASPIRE_EP17WD_RGB_ASPIRE2105280141-video-index0
@@ -24,4 +25,4 @@ pipeline:
     bitrate_kbps: 2000
     fps: 30
 recording:
-  dir: /tmp/petrel-build/recs
+  dir: /opt/petrel/data/recordings

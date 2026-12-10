@@ -6,6 +6,10 @@ After=network.target local-fs.target npu-S11.service
 
 [Service]
 Type=simple
+# 以 firefly 运行（P9，2026-12-10）：与 soak 实测运行态一致。
+# /run/petrel 由应用自建（main.c mkdir，EEXIST 容忍），不用 RuntimeDirectory。
+User=firefly
+Group=firefly
 ExecStart=/opt/petrel/bin/petrel-pipe --cam nir --config /opt/petrel/config/config.local.yaml
 Restart=always
 RestartSec=2

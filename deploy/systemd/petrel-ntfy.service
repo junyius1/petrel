@@ -17,7 +17,8 @@ User=ntfy
 Group=ntfy
 RuntimeDirectory=ntfy
 RuntimeDirectoryMode=0750
-ExecStart=/usr/local/bin/ntfy serve --listen-http :8080 --no-log-dates
+# cache-file（P9，2026-12-10 对齐设备版）：消息持久缓存，重启后离线消息可补投
+ExecStart=/usr/local/bin/ntfy serve --listen-http :8080 --no-log-dates --cache-file /var/lib/ntfy/ntfy.db
 ExecReload=/bin/kill --signal HUP $MAINPID
 Restart=on-failure
 RestartSec=3

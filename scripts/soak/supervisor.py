@@ -18,8 +18,8 @@ import subprocess
 import sys
 import time
 
-SOAK = "/tmp/soak"
-B = "/tmp/petrel-build"
+SOAK = os.environ.get("PETREL_SOAK_DIR", "/tmp/soak")
+B = os.environ.get("PETREL_HOME", "/opt/petrel")
 CFG = B + "/det_cfg.yaml"
 PCFG = B + "/test_cfg_640.yaml"
 CRED = B + "/credentials.local.yaml"

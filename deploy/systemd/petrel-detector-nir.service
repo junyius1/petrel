@@ -10,10 +10,17 @@ After=network.target local-fs.target npu-S11.service petrel-pipe-nir.service
 
 [Service]
 Type=simple
+# 以 firefly 运行（P9，2026-12-10）：librknn_api.so 的 site-packages 候选路径
+# 依赖 firefly 的 HOME，必须非 root。
+User=firefly
+Group=firefly
 ExecStart=/usr/bin/python3 /opt/petrel/src/detector/live.py --cam nir --config /opt/petrel/config/config.local.yaml
 Restart=always
 RestartSec=3
 Environment=LD_LIBRARY_PATH=/usr/lib
+# PYTHONPATH 显式声明（P9，2026-12-10）：live.py 自带 sys.path bootstrap，
+# 此处显式化以对齐 soak supervisor 的等价环境，避免依赖 bootstrap 行为。
+Environment=PYTHONPATH=/opt/petrel/common:/opt/petrel/src:/opt/petrel/src/common:/opt/petrel/src/detector
 # 检测/事件崩溃不影响另一路与采集（各自独立进程）；
 # 残留 .incomplete 由 pipe 启动清理兜底，detector 重启后状态机从 IDLE 重建。
 

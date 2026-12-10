@@ -23,11 +23,13 @@ import sqlite3
 import sys
 import time
 
-SOAK = "/tmp/soak"
-B = "/tmp/petrel-build"
+SOAK = os.environ.get("PETREL_SOAK_DIR", "/tmp/soak")
+B = os.environ.get("PETREL_HOME", "/opt/petrel")
 COMMON = B + "/common"
-REC_DIR = B + "/recs"
-DB = B + "/ctrl/sync_queue.db"
+# REC_DIR / DB 跟随 det_cfg.yaml 的生产布局（/opt/petrel/data/...）。
+# 可用 env 覆盖以匹配现场配置漂移。
+REC_DIR = os.environ.get("PETREL_REC_DIR", B + "/data/recordings")
+DB = os.environ.get("PETREL_QUEUE_DB", B + "/data/state/sync_queue.db")
 SAMPLE_SEC = int(os.environ.get("SOAK_SAMPLE_SEC", "300"))
 INJECT_SEC = int(os.environ.get("SOAK_INJECT_SEC", "7200"))
 COMPONENTS = ["pipe_rgb", "pipe_nir", "det_rgb", "det_nir", "ctrl"]
