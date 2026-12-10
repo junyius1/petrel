@@ -380,10 +380,47 @@ def _npu_state_path(dsec):
     return os.path.join(root, "state", "npu_hang.json")
 
 
+def _boot_uptime_sec():
+    """系统 uptime（秒）；读 /proc/uptime，失败返回大值（不误判为 boot 期）。"""
+    try:
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
+    except Exception:
+        return 1e9
+
+
+# P9.2（2026-12-10 重启循环实证，r2 修正）：boot 宽限期。boot 后 NPU 栈
+# 就绪耗时实测 ~2-5min（固件烧写 + proxy 重建），连番快速 reboot 后可能
+# 长达 15min+（NPU 芯片从半坏态恢复）。此间 detector 的 init 必挂（proxy
+# 未就绪）；这段 init_hang 是启动竞态不是驱动故障，不得写入 P8.8 判定
+# 状态（r2 关键修正：原先宽限期内仍写 state，宽限期一过"幽灵时间戳"
+# 直接跨阈值触发 AUTO REBOOT，实测 300s 时第 5/6 分钟触发二次 reboot）。
+# 宽限期内 init_hang 只记日志不写 state，systemd 重试直至 NPU 就绪。
+# 取 600s：正常 boot（2-5min）完全覆盖；超过 600s 仍 init hang 的极端
+# 场景（NPU 半坏）按真实故障处理，P8.8 计数重启是正确行为。
+BOOT_GRACE_SEC = 600
+
+
 def _npu_hang_maybe_reboot(cam, reason, state_path, threshold, window_sec,
                            notifier, log):
     """追加一条 hang 时间戳；窗口内累计 >= threshold -> 整机 reboot。
-    永不抛异常（reboot best-effort；失败则记录"需人工重启"，仍照常 exit）。"""
+    永不抛异常（reboot best-effort；失败则记录"需人工重启"，仍照常 exit）。
+
+    P9.2r2 boot 宽限期（2026-12-10 两轮重启循环实证）：boot 后 NPU 栈就绪
+    耗时远超预期——固件烧写 ~2-3min + proxy 重建 + NPU 芯片从连番快速
+    reboot 中恢复，实测 init 在 boot 后 16min 才成功。就绪前的每次
+    Detector() 都挂 60s 被 init 看门狗记 hang，这些 init_hang 是**启动
+    竞态不是驱动故障**，若写入状态文件会在宽限期结束后留下"幽灵时间戳"
+    ——下一次 init_hang 直接跨阈值触发 AUTO REBOOT（实测 grace=300s 时
+    第 5/6 分钟就因此触发二次 reboot）。故宽限期内 init_hang **只记日志、
+    完全不写 state**；systemd Restart=always 持续重试，NPU 就绪后 init
+    成功即收敛。infer_hang 不受影响（只能发生在 init 成功后 = 真实运行
+    期 hang，照常计数判定）。"""
+    if reason.startswith("init_hang") and _boot_uptime_sec() < BOOT_GRACE_SEC:
+        log("boot grace (uptime < %ds): init_hang NOT recorded (NPU stack "
+            "still recovering at boot; no state accumulation); systemd "
+            "restart will retry until NPU ready" % BOOT_GRACE_SEC)
+        return
     import json
     import subprocess
     now = time.time()
