@@ -82,6 +82,12 @@ detector:
                                         # npu_transfer_proxy 传数据（recv 无超时），
                                         # proxy 失能时实测永久挂死无自愈（12-09 长稳实证）
   infer_watchdog_sec: 15                # NPU 推理看门狗（P8）：infer 超此秒数不返回
+  npu_reboot_threshold: 3               # NPU hang 自动重启（P8.8）：窗口内累计 >= 此次数的
+                                        # NPU hang（init/infer 看门狗，两相机共享计数）
+                                        # 判定 NPU 驱动不自愈 -> sudo reboot 整机（进程级
+                                        # 重启救不了挂死的 npu_transfer_proxy）
+  npu_reboot_window_sec: 300            # P8.8: 判定窗口秒数；成功的 init 不计数，旧 hang
+                                        # 自然老出窗口 -> 偶发抖动不误触发
                                         # -> ntfy 告警 + 进程 exit(1) 由 systemd 重启
   rss_limit_mb: 300                     # detector RSS 水位守护（P8）：VmRSS 超此值自退
                                         # 重启回收（RKNN 内存缓涨缓解，根因 V2 排查）

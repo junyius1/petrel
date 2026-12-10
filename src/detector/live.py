@@ -362,6 +362,84 @@ def _rss_guard_notify(notifier, cam, mb, log):
         log("rss guard ntfy failed (ignored): %r" % (e,))
 
 
+# ----------------------------------------------------------------------------
+# NPU hang -> 自动 reboot（P8.8，2026-12-10 用户要求"不自愈就自动重启"）
+# ----------------------------------------------------------------------------
+# 实证（2026-12-10 round7 + 12-09 长稳）：RKNN / npu_transfer_proxy 挂死后，
+# 看门狗 os._exit(1) 只杀 Python 进程，NPU 驱动状态**不受影响**；supervisor 拉起
+# 新进程，新进程 init 仍连到挂死的 proxy -> 60s INIT WATCHDOG 超时 -> exit(1)
+# -> 无限 ~63s/次重启循环，进程级重启**无法自愈**，唯一复位手段是整机 reboot。
+# 策略：detector 每次 NPU hang（init 或 infer 看门狗）追加一条时间戳到状态文件
+# （跨进程持久，reboot 后 /tmp 或窗口过滤都会重置）。窗口内有 >= threshold 条
+# 即判定"不自愈" -> sudo reboot。成功的 init 不追加，旧时间戳自然老出窗口 ->
+# 偶发单次抖动（能自愈的）达不到阈值，不误触发。
+def _npu_state_path(dsec):
+    """状态文件：模型目录(=部署根) 下 state/npu_hang.json，部署路径自适应。"""
+    model = dsec.get("model") or "/tmp/petrel-model"
+    root = os.path.dirname(os.path.abspath(model))
+    return os.path.join(root, "state", "npu_hang.json")
+
+
+def _npu_hang_maybe_reboot(cam, reason, state_path, threshold, window_sec,
+                           notifier, log):
+    """追加一条 hang 时间戳；窗口内累计 >= threshold -> 整机 reboot。
+    永不抛异常（reboot best-effort；失败则记录"需人工重启"，仍照常 exit）。"""
+    import json
+    import subprocess
+    now = time.time()
+    times = []
+    try:
+        with open(state_path) as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                times = [float(t) for t in data]
+    except Exception:
+        times = []
+    times.append(now)
+    times = [t for t in times if now - t < window_sec]  # 只保留窗口内
+    times.sort()
+    try:
+        d = os.path.dirname(state_path)
+        if d and not os.path.isdir(d):
+            os.makedirs(d)
+        with open(state_path, "w") as f:
+            json.dump(times, f)
+    except Exception as e:
+        log("NPU hang state write failed (ignored): %r" % (e,))
+    log("NPU hang recorded reason=%s count_in_window=%d/%d"
+        % (reason, len(times), threshold))
+    if len(times) < threshold:
+        return
+    # 阈值达到 -> 判定不自愈 -> 整机 reboot
+    log("NPU hang x%d within %ds -> 判定不自愈, sudo reboot"
+        % (len(times), int(window_sec)))
+    try:
+        if notifier is not None:
+            notifier.send(
+                "Petrel: NPU 挂死，自动重启设备 [%s]" % cam,
+                "NPU 连续 %d 次 hang（%ds 内）无法自愈，执行 sudo reboot；"
+                "重启后全部组件自动拉起。"
+                % (len(times), int(window_sec)),
+                priority="high", tags="rotating_light",
+                dedup_key="npureboot_%s" % cam, dedup_window=120.0)
+    except Exception as e:
+        log("npu reboot ntfy failed (ignored): %r" % (e,))
+    try:
+        subprocess.call(["sudo", "-n", "reboot"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        # reboot 二进制缺失时退而求其次 systemctl reboot
+        try:
+            subprocess.call(["sudo", "-n", "systemctl", "reboot"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+        except Exception as e2:
+            log("AUTO REBOOT FAILED: %r / %r -> 需人工重启" % (e, e2))
+            return
+    log("AUTO REBOOT invoked; waiting for shutdown")
+    time.sleep(3)  # 给 systemd 时间接收 reboot 请求（随后进程被 os._exit 杀掉）
+
+
 def do_actions(client, actions, log):
     """执行状态机动作。start_rec/stop_rec 失败不致命：记日志，状态机已推进
     （pipe 恢复后下一事件正常；残留 .incomplete 由 pipe 启动清理兜底）。"""
@@ -449,6 +527,10 @@ def run_live(cam, cfg_path, stop_evt, log):
         % (cam, model, conf, bspec, interval_ms, no_person_s, min_event_s))
 
     rpath = (dsec.get("npu") or {}).get("rpath") or "/usr/lib"
+    # P8.8: NPU hang -> 自动 reboot（阈值/窗口，默认 3 次 / 300s）
+    npu_state = _npu_state_path(dsec)
+    npu_threshold = int(dsec.get("npu_reboot_threshold", 3))
+    npu_window = float(dsec.get("npu_reboot_window_sec", 300))
     # P8.2 init 看门狗（2026-12-09 长稳缺陷 3 修复）：RKNN 模型初始化经
     # npu_transfer_proxy（系统级 NPU 传输守护）unix socket 传数据，该 recv
     # 无超时。实证：proxy 失能时 Detector() 永久挂起——进程在启动第 1 秒
@@ -470,6 +552,11 @@ def run_live(cam, cfg_path, stop_evt, log):
     if "det" not in det_box:
         log("INIT WATCHDOG: Detector() not finished in %ds (npu_transfer_proxy "
             "hang, init path has no timeout) -> ntfy + exit(1)" % init_timeout)
+        # P8.8: 记一次 NPU hang；窗口内累计 >= 阈值 => 判定不自愈 => 整机 reboot
+        # （reboot 成功则进程被 shutdown 带走；失败则照常走下面的 os._exit(1)
+        #  交 supervisor 重试，并保留"需人工重启"日志）
+        _npu_hang_maybe_reboot(cam, "init_hang", npu_state, npu_threshold,
+                               npu_window, notifier, log)
         try:
             if notifier is not None:
                 notifier.send("[%s] NPU init hang" % cam,
@@ -482,9 +569,16 @@ def run_live(cam, cfg_path, stop_evt, log):
     sm = PersonEventState(no_person_s, min_event_s, time.time, log, cam)
     client = PipeClient(cam, timeout=5.0)
     # P8: NPU inference watchdog (hang -> ntfy + os._exit(1), see InferWatchdog)
+    # P8.8: on_dead 先记一次 NPU hang（窗口内累计 >= 阈值 => 自动 reboot），
+    # 再发看门狗 ntfy。infer hang 是 NPU 变坏的首要信号；若 hang 能自愈，
+    # 下一轮 init 成功即不追加，时间戳老出窗口，单次抖动不会触发 reboot。
+    def _on_npu_dead(r):
+        _npu_hang_maybe_reboot(cam, "infer_hang: %s" % r, npu_state,
+                               npu_threshold, npu_window, notifier, log)
+        _watchdog_notify(notifier, cam, r, log)
     watchdog = InferWatchdog(
         det, timeout=float(dsec.get("infer_watchdog_sec", 15)),
-        on_dead=lambda r: _watchdog_notify(notifier, cam, r, log),
+        on_dead=_on_npu_dead,
         log=log)
 
     # P8: detector RSS 守护（RKNN/推理路径内存缓涨 → 到水位自退重启回收）
