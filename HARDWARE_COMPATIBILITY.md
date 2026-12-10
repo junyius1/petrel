@@ -708,3 +708,39 @@ USB 重枚举）后 `VIDIOC_S_CTRL` 逐条下发并读回确认，失败只告�
 设备 v4l2-ctl 过旧，**不支持逗号多控制**（`-c a=1,b=2` → `EINVAL`）。
 自动化脚本/诊断必须逐条 `-c`，且设置后逐条 `-C` 读回验证
 （`-C` 多控制同样会 `failed: Invalid argument`）。
+
+## 16. 第六轮实测：V1.1 RTSP Probe-1（RGA 640×960 双 blit → MPP 硬编，2026-12-10）
+
+**结论：PASS。** 640×960 NV12 上下 1:1 合成（RGA 3.02 双 `c_RkRgaBlit`，
+dst 走 DRM prime fd）→ MPP H.264 High/100 CBR 2Mbps 15fps GOP30 硬编
+（`mpp_buffer_import(MPP_BUFFER_TYPE_EXT_DMA)` 整程一次），300 帧 0 错误。
+
+| 项 | 实测 |
+|---|---|
+| 双 blit 耗时 | 中位 **1.25 ms**（预算 66ms/帧） |
+| 编码耗时 | 中位 **9.1 ms** |
+| fd | f16 后 **恒 27**（热身后零增长；前 16 帧 +6 为 VPU 惰性初始化，非泄漏） |
+| 合成正确性 | CPU 回读上半/下半 Y 值符合预期（blit 真实发生） |
+| 码流 | H.264 High 640×960 yuv420p 15/1，ffprobe `nb_read_frames=302` 零告警 |
+
+新增设备事实：
+- 本机 RGA 走 **DRM allocator**（`/dev/dri/renderD128`；MPP 日志
+  "NOT found ion allocator / found drm allocator"）——与 §14 的
+  `EXT_DMA` import 路径同源，640×960 尺寸无新坑。
+- 640×960 全偶数，RGA blit 无对齐问题（§14 的偶数对齐约束在此尺寸
+  天然满足）。
+- MPP 编码器 config 键名实测有效：`rc:fps_in_denorm`/`rc:fps_out_denorm`
+  （非 `*_den`）、`h264:profile=100`（High）、`h264:cabac_en`、
+  `h264:trans8x8`。
+
+已知坑（probe 开发期踩中，生产 petrel-rtsp 实现须规避）：
+1. CPU 填充 NV12 时 UV 平面是 **w*h/2 字节**（w*h/4 个交错对），
+   按 w*h 字节写即越界 segfault。
+2. 顺序：RGA 自检（真实 blit+回读）必须**先于** MPP init
+   （§14 diag3 同坑）。
+3. 退出时 MPP 1.4.0 析构 abort（R6）——生产长驻不 destroy 不受影响；
+   测试程序统计输出后应 `_exit()`。
+
+完整判据对照、fd 判据修正论证与 `rga_set_rect` 等 API 细节：
+`docs/RTSP_PROBE_RESULTS.md` §Probe-1；源码 `probes/rtsp/probe1.c`
+（复跑 `python3 probes/rtsp/run_probe1.py`）。

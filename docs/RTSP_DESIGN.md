@@ -94,6 +94,8 @@ PRD §16 要求：RGB/NIR 两路带检测框画面上下拼接 → H.264 → RTS
 
 ### 3.1 Probe-1：RGA 合成 → MPP 编码链路（最小 C 程序，~200 行）
 
+**状态：✅ PASS（2026-12-10，实测与判据对照见 `docs/RTSP_PROBE_RESULTS.md` §Probe-1）**
+
 目的：确认 640×960 合成场景下 RGA→MPP import 组合成立 + 量化性能
 （1024×1536 为配置可切项，代码路径相同，不单独探测）。
 
@@ -314,7 +316,7 @@ rtsp:
 
 | 阶段 | 内容 | 退出条件 |
 |---|---|---|
-| P9.5a | Probe-1（RGA 合成→MPP 编码 C 程序，设备端编译） | §3.1 断言 A-E 全过，证据入 `HARDWARE_COMPATIBILITY.md` |
+| P9.5a | Probe-1（RGA 合成→MPP 编码 C 程序，设备端编译） | §3.1 断言 A-E 全过，证据入 `HARDWARE_COMPATIBILITY.md` | ✅ **DONE 2026-12-10**：PASS，证据 `docs/RTSP_PROBE_RESULTS.md` §Probe-1 |
 | P9.5b | Probe-2（RTSP server 原型 + 手机兼容） | §3.2 A-C 全过（或触发回退判据 → 改选型 A，更新本设计 §4.5 决策） |
 | P9.5c | Probe-3（`PRT_REQUEST_OVERLAY` 协议 + 拉帧开销） | §3.3 A-C 全过 |
 | P9.6 | `petrel-rtsp` 主体（C，~1200 行：UDS 拉帧×2 + 帧配对 + RGA 合成 + MPP 编码 + RTSP server + 监控）+ `proto.{h,py}` 扩展 + 配置段 | 设备端本地跑通：ffprobe 拉流成功、画面上下正确带框 |
