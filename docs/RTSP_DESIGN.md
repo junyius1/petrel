@@ -38,10 +38,13 @@
    （`gstreamer1.0-rtsp` 1.14.5，apt 可用）为备选回退。
    主方案比备选少 1 次内存复制（§4.5 对比表）。
 
-4. **1024×768 输入分辨率是配置目标值，默认实现用现有 640×480 绘框帧
-   经 RGA 硬件缩放到 1024×768 区域合成 1024×1536**（PRD §16.11.4 兼容方案）；
-   原生 1024×768 采集作为后续可选项（需改 pipe 采集分辨率，牵连检测/录像
-   链路，单独评估，不在 V1.1 范围）。
+4. **合成输出 640×960（2026-12-11 用户定案）**：现有 640×480 绘框帧
+   1:1 垂直拼接，原生锐利、不做放大、不加 USB 带宽负担。原生 1024×768
+   采集管线（输出 1024×1536）列为后续独立评估项，不在 V1.1 范围；
+   合成输出尺寸走配置（`rtsp.out_width/out_height`），未来可切。
+5. **手机目标（2026-12-11 用户定案）**：Samsung Galaxy S10+ 为主要
+   目标设备**必须通过**（VLC + tinyCam + 悬浮窗，A22–A24）；
+   A22/A23/A24 为可选兼容设备（在场则顺带测）。
 
 ---
 
@@ -91,16 +94,17 @@ PRD §16 要求：RGB/NIR 两路带检测框画面上下拼接 → H.264 → RTS
 
 ### 3.1 Probe-1：RGA 合成 → MPP 编码链路（最小 C 程序，~200 行）
 
-目的：确认 1024×1536 合成场景下 RGA→MPP import 组合成立 + 量化性能。
+目的：确认 640×960 合成场景下 RGA→MPP import 组合成立 + 量化性能
+（1024×1536 为配置可切项，代码路径相同，不单独探测）。
 
 ```
 步骤：
 1. c_RkRgaGetAllocBuffer 分配：
    srcA/srcB：640×480 NV12（模拟两路绘框帧）
-   dst[2]：  1024×1536 NV12（合成目标，2 slot 轮转）
+   dst[2]：  640×960 NV12（合成目标，2 slot 轮转）
 2. 每帧（100 帧测试序列，src 用 rga 画不同色块/移动图案以便肉眼验证）：
-   c_RkRgaBlit(srcA → dst[0,0,1024,768])        # scale blit 640×480→1024×768
-   c_RkRgaBlit(srcB → dst[0,768,1024,768])
+   c_RkRgaBlit(srcA → dst[0,0,640,480])          # 1:1 blit 上半（RGB）
+   c_RkRgaBlit(srcB → dst[0,480,640,480])         # 1:1 blit 下半（NIR）
    mpp_buffer_import(dst[i] fd, EXT_DMA) → encode_put_frame
 3. 收 100 个编码包，落文件；ffprobe 验证可解 + 上半/下半色块位置正确
 断言（全部记录输出）：
@@ -111,8 +115,8 @@ PRD §16 要求：RGB/NIR 两路带检测框画面上下拼接 → H.264 → RTS
   E. ffprobe 解码无错帧，画面上下分区正确（抽帧截图留证）
 ```
 
-不通过 → 停，回查 RGA scale blit 对齐/stride 配置（1024×1536 全偶数应无
-对齐问题；stride 按 MPP 要求设 `hor_stride=1024, ver_stride=1536`）。
+不通过 → 停，回查 RGA blit 对齐/stride 配置（640×960 全偶数应无
+对齐问题；stride 按 MPP 要求设 `hor_stride=640, ver_stride=960`）。
 
 ### 3.2 Probe-2：RTSP server 兼容性原型（~300 行 C）
 
@@ -121,7 +125,7 @@ PRD §16 要求：RGB/NIR 两路带检测框画面上下拼接 → H.264 → RTS
 ```
 步骤：
 1. 最小 RTSP server：RTSP/1.0 方法 DESCRIBE/SETUP/PLAY/TEARDOWN，
-   TCP interleaved（channel 0x00 视频），SDP 静态（H.264, 1024x1536, 15fps）
+   TCP interleaved（channel 0x00 视频），SDP 静态（H.264, 640x960, 15fps）
 2. H.264 RTP payload：单个 NALU 短则 STAP-A，长则 FU-A 分片；
    SPS/PPS 随 I 帧前置（RTP SPS/PPS NRI 方式 + SDP config 兜底）
 3. 源：Probe-1 的编码包（或 ffmpeg 生成 h264 文件按 15fps 切包）
@@ -231,13 +235,14 @@ petrel-rtsp 内部，每路一个 2 槽缓存（latest + pending）：
 ### 4.4 合成与编码（全硬件，复用生产模式）
 
 ```
-dst NV12 1024×1536 ×2 slot（RGA 分配，c_RkRgaGetAllocBuffer，固定池零 alloc/free）
+dst NV12 640×960 ×2 slot（RGA 分配，c_RkRgaGetAllocBuffer，固定池零 alloc/free）
   slot 轮转：合成写 slot A 时编码器读 slot B（避免 RGA 写 / MPP 读竞争）
 
 每帧合成：
-  c_RkRgaBlit: src=rgb帧(640×480 NV12)  → dst 区 (0,0,1024,768)    [RGA scale]
-  c_RkRgaBlit: src=nir帧(640×480 NV12)  → dst 区 (0,768,1024,768)  [RGA scale]
-  （两路 src rect w/h 与 dst rect w/h 不同 = RGA 硬件缩放，无 CPU 参与）
+  c_RkRgaBlit: src=rgb帧(640×480 NV12)  → dst 区 (0,0,640,480)    [1:1 blit]
+  c_RkRgaBlit: src=nir帧(640×480 NV12)  → dst 区 (0,480,640,480)  [1:1 blit]
+  （640×960 原生 1:1 拼接无缩放；未来切 1024×768 源时 src/dst 尺寸不同 =
+  RGA 硬件缩放，同一代码路径，无 CPU 参与）
 
 编码（hwpipe E1 模式原样复用）：
   mpp_buffer_import(dst[slot].fd, MPP_BUFFER_TYPE_EXT_DMA) ×2（init 时一次，整程复用）
@@ -245,7 +250,8 @@ dst NV12 1024×1536 ×2 slot（RGA 分配，c_RkRgaGetAllocBuffer，固定池零
   输出包 3 槽轮转（MPP 池不复用教训）
 ```
 
-- 1024×768 目标区域全偶数、NV12 对齐满足（§2 已知坑 ③ 已核对）。
+- 640×960 全偶数、NV12 对齐满足（§2 已知坑 ③ 已核对）；1024×1536 模式
+  同样满足。
 - 若后续需要原生 1024×768 源：pipe 增加独立 1024×768 采集管线
   （`PRT_REQUEST_OVERLAY` 带 `width/height` 参数），不在 V1.1 实现，
   单独设计（牵连 USB 带宽 4 路采集 + MPP 4 解码器 + RAM，需专门评估）。
@@ -272,7 +278,7 @@ tinyCam 的 SDP/时序兼容有出入，A 是零架构改动的回退——合�
 - 周期日志（60s，对齐其他组件 `cycle60s` 风格）：
 
 ```
-[rtsp] cycle60s: clients=1 out=1024x1536@15.0fps bitrate=2013kbps
+[rtsp] cycle60s: clients=1 out=640x960@15.0fps bitrate=2013kbps
   rga_blit ok/fail=900/0 encode_err=0 drop_stale=12
   sync_diff avg=18ms max=61ms p99=45ms
   src_ts rgb=..seq.. nir=..seq.. (可追溯源帧)
@@ -290,8 +296,8 @@ rtsp:
   port: 8554
   path: /combined
   fps: 15                 # 合成/推流帧率（≤ 源帧率）
-  out_width: 1024         # 合成输出（源 640×480 由 RGA 缩放进 1024×768 区）
-  out_height: 1536
+    out_width: 640          # 合成输出（2026-12-11 定案：640×480 1:1 原生锐利）
+    out_height: 960
   bitrate_kbps: 2000
   gop: 30
   max_sync_diff_ms: 100   # 帧配对最大等待（PRD §16.5.4）
@@ -327,12 +333,12 @@ RTSP 验收的 24h 长稳（A27）并入 round 9（部署完成后开新窗口�
 
 | 风险 | 概率 | 影响 | 回退/缓解 |
 |---|---|---|---|
-| RGA scale blit 640→1024 质量不满意（放大模糊） | 中 | 体验 | 改输出 640×960（原生分辨率合成，`out_width/height` 配置即可）；或后续原生 1024×768 采集管线 |
+| （已定案 640×960 原生拼接，无放大问题） | — | — | 若后续要 1024×1536：`out_width/height` 切 1024/1536（RGA 硬件 scale）或原生 1024×768 采集管线 |
 | 自研 RTSP 与 tinyCam 不兼容 | 中 | 验收 A23 | Probe-2 提前暴露 → 方案 A（rtspsink），+1 次复制为记录在案的代价 |
 | MPP 3 编码器并发（2 录像 + 1 推流）资源争用 | 低 | 录像 fps 下降 | VPU 余量实测（RK3399Pro VPU 远大于 3×720p 级）；不足则推流降到 1080p 以内/降 fps |
-| UDS 拉帧 15fps×2 对 pipe 的干扰 | 低 | 录像链路 | Probe-3 量化；必要时拉帧降到 10fps（1024×1536@10 仍流畅） |
+| UDS 拉帧 15fps×2 对 pipe 的干扰 | 低 | 录像链路 | Probe-3 量化；必要时拉帧降到 10fps（640×960@10 仍流畅） |
 | fd/RGA 泄漏（已知坑） | 低 | 长跑 EMFILE | 固定 buffer 池 + 零 alloc/free（生产既有实践直接继承）；A27 监控 fd 数 |
-| 1024×1536 编码 RAM 增量 | 低 | OOM | dst 2 slot × 2.3MB + MPP DPB ≈ 15-25MB，总 RAM 2GB 余量充足；A27 监控 RSS |
+| 640×960 编码 RAM 增量 | 低 | OOM | dst 2 slot × 0.6MB + MPP DPB ≈ 5-8MB，总 RAM 2GB 余量充足；A27 监控 RSS |
 | 手机息屏/后台断连频繁 | 中 | 体验 | RTSP server 常驻 + 自动重连（A25 覆盖）；文档说明手机端保活建议 |
 
 ---
@@ -345,8 +351,8 @@ RTSP 验收的 24h 长稳（A27）并入 round 9（部署完成后开新窗口�
 | A17 布局 | 拉流抽帧截图（上半 RGB 彩色/下半 NIR 灰度特征） | 截图入 TEST_REPORT |
 | A18 检测框 | 制造 person 事件，抽帧确认两半各有绿框且与录像文件框一致 | 抽帧 + 同事件录像文件对照 |
 | **A19 RGA 合成实证** | ① `strace -f -e trace=openat,ioctl` petrel-rtsp：见 `/dev/dri/renderD128` open + RGA ioctl 序列，**无** 整幅 memcpy 系统调用；② 合成耗时日志（Probe-1 同款计时，<2ms/帧）；③ 对照：把 `rtsp.compositor` 配置切 `cpu`（仅测试模式，生产禁用）→ 同场景 CPU +15% 以上、耗时 ×50 —— 三证据互相印证 | strace 片段 + 耗时统计 + A/B CPU 对照 |
-| **A20 MPP 编码实证** | ① `ltrace -e mpp_*` 或 strace：见 rockchip_mpp 符号调用/`/dev/` vpu 设备访问；② 编码线程 CPU 占用 <5%；③ 对照：libx264 同参数（1024×1536@15 CBR 2M）在设备上跑 10s，CPU 占用记录（预期 60%+） | ltrace/strace 片段 + CPU 对照表 |
-| A21 RTSP 可访问 | ffprobe（设备外网）+ SDP 内容检查（H.264 payload、1024x1536、15fps） | ffprobe 输出 |
+| **A20 MPP 编码实证** | ① `ltrace -e mpp_*` 或 strace：见 rockchip_mpp 符号调用/`/dev/` vpu 设备访问；② 编码线程 CPU 占用 <5%；③ 对照：libx264 同参数（640×960@15 CBR 2M）在设备上跑 10s，CPU 占用记录（预期 60%+） | ltrace/strace 片段 + CPU 对照表 |
+| A21 RTSP 可访问 | ffprobe（设备外网）+ SDP 内容检查（H.264 payload、640x960、15fps） | ffprobe 输出 |
 | A22/A23/A24 手机 | S10+ VLC + tinyCam 实播 + 悬浮窗 | 用户侧确认 + 录屏 |
 | A25 断连重连 | 手机关 App 重开 / 网络切换，server 日志见 teardown+setup，流恢复 | server 日志 |
 | A26 隔离性 | `kill -9` petrel-rtsp → 5min 观察 pipe/det/ctrl 指标无变化 → 手动/systemd 拉起 → 出流恢复 | journal + 进程指标 |
@@ -371,7 +377,7 @@ A19/A20 的"CPU 合成/编码"对照模式（`rtsp.compositor: cpu` /
 - 验收：`docs/P9.8_RTSP_ACCEPTANCE.md`
 
 **待用户确认点**（评审时）：
-1. 默认输出分辨率：1024×1536（640 源放大）还是 640×960（原生）？
-   —— 设计默认 1024×1536（对齐 PRD 初始参数），配置可切。
+1. ~~默认输出分辨率~~ **已定案（2026-12-11）：640×960 原生 1:1 拼接**
+   （用户选择原生锐利，不做放大）；1024×1536 走 `out_width/height` 配置可切。
 2. RTSP 端口 8554 与路径 `/combined` 是否符合期望。
 3. 手机兼容性测试（A22/A23）执行时间（需要用户手机在场）。
