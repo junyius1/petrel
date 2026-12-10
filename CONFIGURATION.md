@@ -116,7 +116,7 @@ ctrl:
   poll_sec: 5                           # 扫描/调度周期
   retry_base_sec: 10                    # 指数退避基数（10s×2^n）
   retry_max_sec: 300                    # 退避上限
-  backlog_alert: 3                      # 待同步积压 ≥ 此数发 sync_backlog 告警
+  backlog_alert: 5                      # 待同步积压 ≥ 此数发 sync_backlog 告警（P8.7: 3→5，大文件传输期间瞬时排队不再误报）
   storage_warn_gb: 1.0                  # 录像盘剩余低于此值告警
   storage_used_pct: 90                  # 或使用率高于此值告警（满足其一即告警）
   verify_readback: true                 # SHA-256 远端回读校验（铁律：通过前不删本地）

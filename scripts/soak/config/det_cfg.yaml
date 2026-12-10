@@ -37,7 +37,7 @@ ctrl:
   poll_sec: 5
   retry_base_sec: 10
   retry_max_sec: 300
-  backlog_alert: 3
+  backlog_alert: 5   # P8.7: 3→5，大文件传输期间瞬时排队不再误报
   storage_warn_gb: 1.0
   storage_used_pct: 90
   # P8.5（2026-12-09 用户要求）：连续同步模式

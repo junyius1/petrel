@@ -113,7 +113,7 @@ ctrl:
   poll_sec: 5                           # 扫描/调度周期
   retry_base_sec: 10                    # 指数退避基数（10s 起 2x，上限 300s）
   retry_max_sec: 300
-  backlog_alert: 3                      # 待同步积压达到此数告警
+  backlog_alert: 5                      # 待同步积压达到此数告警（P8.7: 3→5，大文件传输期间瞬时排队不再误报）
   storage_warn_gb: 1.0                  # 录像盘剩余低于此值告警
   storage_used_pct: 90
   verify_readback: true                 # true=SHA-256 远端回读校验；false=只验 size
@@ -142,3 +142,7 @@ ntfy:
   # 告警类型：event_start / event_end（detector 发）、
   # nas_offline / nas_recovered / low_storage / sync_backlog（ctrl 发）。
   # ntfy 不可用只记日志，绝不影响采集/检测/录像（PRD §10）。
+    # 震动策略（P8.7，用户"只看到人才震动"）：priority=high 震动 =
+    #   person detected（🔴 red_circle 标记）+ detector crash/RSS guard
+    #   （进程即将重启，用户保留震动）；其余（person gone/全部系统告警）
+    #   priority=low 静默送达（无震动无声，通知进抽屉，消息照常发）。

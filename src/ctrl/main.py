@@ -58,7 +58,7 @@ DEFAULTS = {
     "ctrl": {"db": "/tmp/petrel-build/ctrl/sync_queue.db",
              "poll_sec": 5,
              "retry_base_sec": 10, "retry_max_sec": 300,
-             "backlog_alert": 3,
+             "backlog_alert": 5,   # P8.7: 3->5，大文件传输期间瞬时排队不再误报
              "storage_warn_gb": 1.0,   # 剩余低于此值告警
              "storage_used_pct": 90,   # 或 使用率高于此值告警
              "verify_readback": True,  # SHA 回读验证（默认开；可关=只验 size）
@@ -216,10 +216,10 @@ class SyncService(object):
         ok, detail = self.smb.connect()
         if ok:
             if self.nas_down_since:
-                self.ntfy.system("nas_recovered",
+                self.ntfy.system_silent("nas_recovered",   # P8.7: 静默送达
                                  "NAS 已恢复（断连 %ds）"
                                  % int(time.time() - self.nas_down_since),
-                                 priority=3)
+                                 )
             self.nas_down_since = 0
             self.nas_ok = True
             self.log("NAS 已连接 %s/%s" % (self.nas["ip"],
@@ -227,8 +227,8 @@ class SyncService(object):
         else:
             if not self.nas_down_since:
                 self.nas_down_since = time.time()
-                self.ntfy.system("nas_offline",
-                                 "NAS 不可用: %s" % detail, priority=4)
+                self.ntfy.system_silent("nas_offline",
+                                 "NAS 不可用: %s" % detail)
             self.nas_ok = False
         return self.nas_ok
 
@@ -392,11 +392,11 @@ class SyncService(object):
                     error))
         # 连续失败告警
         if n in (3, 10, 30):
-            self.ntfy.system(
+            self.ntfy.system_silent(
                 "sync_backlog",
                 "同步失败 x%d: %s (%s)" % (n,
                                           t["local_path"].rsplit("/", 1)[-1],
-                                          error), priority=4)
+                                          error))
 
     # ---------- P8.5 live 镜像（2026-12-09 用户要求：边录边同步 NAS）
     def _live_remote(self, local_inc):
@@ -535,10 +535,10 @@ class SyncService(object):
         used_pct = (st.f_blocks - st.f_bfree) * 100.0 / max(st.f_blocks, 1)
         if free_gb < self.ctrl["storage_warn_gb"] or \
                 used_pct > self.ctrl["storage_used_pct"]:
-            self.ntfy.system(
+            self.ntfy.system_silent(
                 "low_storage",
                 "录像盘空间不足: 剩余 %.2f GB (使用率 %.0f%%)"
-                % (free_gb, used_pct), priority=4)
+                % (free_gb, used_pct))
 
     # ---------- 主循环一步
     def tick(self):
@@ -553,8 +553,7 @@ class SyncService(object):
         # 积压告警
         pc = self.q.pending_count()
         if pc >= self.ctrl["backlog_alert"]:
-            self.ntfy.system("sync_backlog", "同步积压 %d 个文件" % pc,
-                             priority=4)
+            self.ntfy.system_silent("sync_backlog", "同步积压 %d 个文件" % pc)
         t = self.q.take_next()
         if t:
             self._process(t)

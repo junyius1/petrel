@@ -154,12 +154,19 @@ class NtfyNotifier(object):
         return False
 
     # ---- 便捷构造（语义固定，调用方少传参）----
+    # 震动策略（P8.7，2026-12-10 用户要求"只看到人才震动"）：
+    #   high = 手机长震动 + 声音：person detected（人事件开始）、
+    #          detector crash / RSS guard（设备进程要重启，用户保留震动）
+    #   low  = 无震动无声音，通知静默进抽屉（仍送达，不是不发）：
+    #          person gone、全部系统类告警
+    # 消息无字体颜色字段（Android 通知不渲染颜色），person 消息用
+    # red_circle tag 让 App 在标题前拼 🔴 作为"红色"视觉标识。
     def event_start(self, cam, n_persons, top_conf, event_id):
         return self.send(
             "Petrel: person detected [%s]" % cam,
             "%d person(s) detected at %s (top conf %.2f). Event %s started; recording."
             % (n_persons, time.strftime("%Y-%m-%d %H:%M:%S"), top_conf or 0.0, event_id),
-            priority="high", tags="running",
+            priority="high", tags="running,red_circle",
             dedup_key="ev_start_%s" % cam, dedup_window=300.0, min_interval=10.0)
 
     def event_end(self, cam, duration_s, event_id, file_name=None):
@@ -168,7 +175,7 @@ class NtfyNotifier(object):
             "Person event %s ended after %.0fs.%s" % (
                 event_id, duration_s,
                 (" Recording: %s" % file_name) if file_name else ""),
-            priority="default", tags="white_check_mark",
+            priority="low", tags="white_check_mark",
             dedup_key="ev_end_%s" % cam, dedup_window=60.0, min_interval=5.0)
 
     def system(self, kind, message, priority="default", tags=None):
@@ -177,3 +184,8 @@ class NtfyNotifier(object):
         return self.send(
             "Petrel: %s" % kind, message, priority=priority, tags=tags,
             dedup_key="sys_%s" % kind, dedup_window=600.0, min_interval=30.0)
+
+    def system_silent(self, kind, message, tags=None):
+        """系统类告警（静默送达）：P8.7——用户"只看到人才震动"，系统告警
+        priority=low（Android 无震动/无声音，通知进抽屉）。消息照常发送。"""
+        return self.system(kind, message, priority="low", tags=tags)
