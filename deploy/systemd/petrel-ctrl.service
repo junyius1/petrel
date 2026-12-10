@@ -15,6 +15,9 @@ Type=simple
 # root 运行虽可读，但与 soak 运行态/文件属主一致性要求一致。
 User=firefly
 Group=firefly
+# /run/petrel（tmpfs）：/run 属 root，firefly 无法自建 -> systemd 以 root
+# ExecStartPre 建目录并归还 firefly（幂等；restart 单服务不删目录/不殃及他路 socket）
+ExecStartPre=+/bin/sh -c "mkdir -p /run/petrel && chown firefly:firefly /run/petrel"
 ExecStart=/usr/bin/python3 /opt/petrel/src/ctrl/main.py --config /opt/petrel/config/config.local.yaml
 Restart=always
 RestartSec=3

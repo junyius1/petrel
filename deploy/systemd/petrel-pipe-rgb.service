@@ -11,6 +11,9 @@ Type=simple
 # pipe 的 socket）；由 main.c 的 mkdir(EEXIST 容忍) 以 firefly 身份自建。
 User=firefly
 Group=firefly
+# /run/petrel（tmpfs）：/run 属 root，firefly 无法自建 -> systemd 以 root
+# ExecStartPre 建目录并归还 firefly（幂等；restart 单服务不删目录/不殃及他路 socket）
+ExecStartPre=+/bin/sh -c "mkdir -p /run/petrel && chown firefly:firefly /run/petrel"
 ExecStart=/opt/petrel/bin/petrel-pipe --cam rgb --config /opt/petrel/config/config.local.yaml
 Restart=always
 RestartSec=2
