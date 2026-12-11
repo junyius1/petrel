@@ -48,7 +48,12 @@ pipeline:
     fps: 30                             # 时间戳基准（录像 -framerate）
     profile: high                       # High profile 100 + CABAC + trans8x8（MPP 1.4.0 实测配置）
 detector:
-  model: /opt/petrel/models/yolov5n_640x480.rknn
+  # 后端按扩展名自动选择：.rknn -> RKNN(NPU)，.onnx -> ONNX Runtime CPU。
+  # 2026-12-11 起 RK1808 硬件故障（USB 断连，firmware/driver 均无法恢复），
+  # 生产切 CPU 降级路线；NPU 修复后可换回 .rknn。
+  # CPU 路径不记 NPU hang state（live.py is_npu 门控），npu_reboot_threshold
+  # 对 CPU 后端无效，保留为 NPU 恢复时的保护。
+  model: /opt/petrel/models/yolov5n_640x480_sim.onnx
   # 检测帧：pipe 侧 RGA 缓存的 clean 640×480 NV12（与视频同分辨率，无 letterbox）；
   # 640×480 视频目标下坐标恒等映射（P2 时代 ×1.6 映射回 1024×768 已作废）
   input_width: 640
@@ -82,10 +87,12 @@ detector:
                                         # npu_transfer_proxy 传数据（recv 无超时），
                                         # proxy 失能时实测永久挂死无自愈（12-09 长稳实证）
   infer_watchdog_sec: 15                # NPU 推理看门狗（P8）：infer 超此秒数不返回
-  npu_reboot_threshold: 3               # NPU hang 自动重启（P8.8）：窗口内累计 >= 此次数的
-                                        # NPU hang（init/infer 看门狗，两相机共享计数）
-                                        # 判定 NPU 驱动不自愈 -> sudo reboot 整机（进程级
-                                        # 重启救不了挂死的 npu_transfer_proxy）
+  # NPU hang 自动重启（P8.8）：窗口内累计 >= 此次数的 NPU hang（init/infer
+  # 看门狗，两相机共享计数）判定 NPU 驱动不自愈 -> sudo reboot 整机（进程级
+  # 重启救不了挂死的 npu_transfer_proxy）。
+  # 注意：.onnx CPU 后端经 live.py is_npu 门控**永不**记录 NPU hang state，
+  # 此阈值对 CPU 后端无效；保留 3 为 NPU 硬件恢复/换 .rknn 后的保护。
+  npu_reboot_threshold: 3
   npu_reboot_window_sec: 300            # P8.8: 判定窗口秒数；成功的 init 不计数，旧 hang
                                         # 自然老出窗口 -> 偶发抖动不误触发
                                         # -> ntfy 告警 + 进程 exit(1) 由 systemd 重启

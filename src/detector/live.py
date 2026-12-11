@@ -577,6 +577,10 @@ def run_live(cam, cfg_path, stop_evt, log):
     # 交 supervisor/systemd 重启；重启后 proxy 若已恢复即自愈。
     import threading
     init_timeout = float(dsec.get("init_timeout_sec", 60))
+    # 2026-12-11 NPU 硬件故障降级：.onnx = CPU(ONNX Runtime) 后端。CPU init
+    # 无 NPU proxy 依赖，hang 不是 NPU 故障信号，不记 NPU hang state（否则
+    # CPU 抖动会误触发 AUTO REBOOT）。后端判定与 main.Detector 一致：按扩展名。
+    is_npu = not (model.endswith(".onnx"))
     det_box = {}
     def _init_worker():
         det_box["det"] = Detector(model, rpath=rpath, conf_thres=conf,
@@ -587,20 +591,29 @@ def run_live(cam, cfg_path, stop_evt, log):
     iw.start()
     iw.join(init_timeout)
     if "det" not in det_box:
-        log("INIT WATCHDOG: Detector() not finished in %ds (npu_transfer_proxy "
-            "hang, init path has no timeout) -> ntfy + exit(1)" % init_timeout)
-        # P8.8: 记一次 NPU hang；窗口内累计 >= 阈值 => 判定不自愈 => 整机 reboot
-        # （reboot 成功则进程被 shutdown 带走；失败则照常走下面的 os._exit(1)
-        #  交 supervisor 重试，并保留"需人工重启"日志）
-        _npu_hang_maybe_reboot(cam, "init_hang", npu_state, npu_threshold,
-                               npu_window, notifier, log)
-        try:
-            if notifier is not None:
-                notifier.send("[%s] NPU init hang" % cam,
-                              "detector rknn init >%ds 无返回 (npu_transfer_proxy "
-                              "疑似失能), 进程自退, 等待重启" % init_timeout)
-        except Exception as ex:
-            log("init watchdog ntfy failed (ignored): %r" % (ex,))
+        log("INIT WATCHDOG: Detector() not finished in %ds (%s backend) "
+            "-> ntfy + exit(1)"
+            % (init_timeout, "NPU/rknn" if is_npu else "CPU/onnx"))
+        if is_npu:
+            # P8.8: 记一次 NPU hang；窗口内累计 >= 阈值 => 判定不自愈 => 整机 reboot
+            # （reboot 成功则进程被 shutdown 带走；失败则照常走下面的 os._exit(1)
+            #  交 supervisor 重试，并保留"需人工重启"日志）
+            _npu_hang_maybe_reboot(cam, "init_hang", npu_state, npu_threshold,
+                                   npu_window, notifier, log)
+            try:
+                if notifier is not None:
+                    notifier.send("[%s] NPU init hang" % cam,
+                                  "detector rknn init >%ds 无返回 (npu_transfer_proxy "
+                                  "疑似失能), 进程自退, 等待重启" % init_timeout)
+            except Exception as ex:
+                log("init watchdog ntfy failed (ignored): %r" % (ex,))
+        else:
+            try:
+                if notifier is not None:
+                    notifier.send("[%s] detector init 超时" % cam,
+                                  "detector onnx init >%ds, 进程自退等待重启" % init_timeout)
+            except Exception as ex:
+                log("init watchdog ntfy failed (ignored): %r" % (ex,))
         os._exit(1)
     det = det_box["det"]
     sm = PersonEventState(no_person_s, min_event_s, time.time, log, cam)
@@ -610,8 +623,10 @@ def run_live(cam, cfg_path, stop_evt, log):
     # 再发看门狗 ntfy。infer hang 是 NPU 变坏的首要信号；若 hang 能自愈，
     # 下一轮 init 成功即不追加，时间戳老出窗口，单次抖动不会触发 reboot。
     def _on_npu_dead(r):
-        _npu_hang_maybe_reboot(cam, "infer_hang: %s" % r, npu_state,
-                               npu_threshold, npu_window, notifier, log)
+        if is_npu:
+            # P8.8: infer hang 是 NPU 变坏的首要信号；窗口内累计 >= 阈值 => 自动 reboot。
+            _npu_hang_maybe_reboot(cam, "infer_hang: %s" % r, npu_state,
+                                   npu_threshold, npu_window, notifier, log)
         _watchdog_notify(notifier, cam, r, log)
     watchdog = InferWatchdog(
         det, timeout=float(dsec.get("infer_watchdog_sec", 15)),

@@ -58,17 +58,31 @@ def detector_cfg(cfg):
 # 推理核心
 # ----------------------------------------------------------------------------
 class Detector(object):
-    """RKNN + YOLOv5 person 解码封装。一帧进（NHWC uint8），person 框出（录像分辨率）。"""
+    """YOLOv5 person 解码封装，推理后端按模型扩展名自动选择：
+      .rknn -> rknn_bind（RK1808 NPU，原路线）
+      .onnx -> onnx_bind（ONNX Runtime CPU，NPU 硬件故障降级路线，2026-12-11）
+    一帧进（NHWC uint8），person 框出（录像分辨率）。live.py 对后端无感知。
+    两后端 infer 输出契约一致：3 个 raw 张量 + run_us（RKNN run_us 为 NPU
+    纯推理时长；onnx 为含前处理的墙钟），decode_yolo 按 stride 自匹配。"""
 
     def __init__(self, model, rpath=None, conf_thres=0.5, iou_thres=0.45, max_det=30):
-        import rknn_bind
-        self.rknn_bind = rknn_bind
-        self.rk = rknn_bind.RKNN(model, rpath=rpath)
+        self.backend = "rknn"
+        if model and model.endswith(".onnx"):
+            import onnx_bind
+            self.rk = onnx_bind.ONNX(model)
+            self.backend = "onnx"
+        else:
+            import rknn_bind
+            self.rk = rknn_bind.RKNN(model, rpath=rpath)
         self.conf_thres = conf_thres
         self.iou_thres = iou_thres
         self.max_det = max_det
-        self.in_w = int(self.rk.in_attr.dims[0])   # dims 顺序 [W,H,C,N]
-        self.in_h = int(self.rk.in_attr.dims[1])
+        if self.backend == "onnx":
+            self.in_w = self.rk.in_w
+            self.in_h = self.rk.in_h
+        else:
+            self.in_w = int(self.rk.in_attr.dims[0])   # dims 顺序 [W,H,C,N]
+            self.in_h = int(self.rk.in_attr.dims[1])
         self._import_decode()
 
     def _import_decode(self):
@@ -80,15 +94,22 @@ class Detector(object):
         self.dy = dy
 
     def sdk(self):
+        """返回 (后端名, 版本, 设备列表)。onnx 无设备概念 -> 空列表。"""
+        if self.backend == "onnx":
+            return ("onnx", self.rk.version(), [])
         api, drv = self.rk.sdk_version()
         return api, drv, self.rk.list_devices()
 
     def infer(self, img_nhwc_uint8):
         """img_nhwc_uint8: (H,W,3) uint8 NHWC。
-        返回 (boxes_xyxy_video 列表, run_us)。boxes 在 (in_w,in_h) 检测分辨率。"""
+        返回 (boxes_xyxy 列表, run_us)。boxes 在 (in_w,in_h) 检测分辨率。"""
         raws, run_us = self.rk.infer(img_nhwc_uint8)
-        reshaped = [self._reshape(r, self.rk.out_attrs[i])
-                    for i, r in enumerate(raws)]
+        if self.backend == "onnx":
+            import numpy as np
+            reshaped = [np.asarray(r, dtype="float32") for r in raws]
+        else:
+            reshaped = [self._reshape(r, self.rk.out_attrs[i])
+                        for i, r in enumerate(raws)]
         boxes = self.dy.decode_person(reshaped, self.in_w, self.in_h,
                                       conf_thres=self.conf_thres,
                                       iou_thres=self.iou_thres,
@@ -163,9 +184,13 @@ def selfcheck(cfgd, frame_path=None):
 
     det = Detector(cfgd["model"], rpath=cfgd["rpath"])
     api, drv, devs = det.sdk()
-    lines.append("rknn api=%s drv=%s" % (api, drv))
-    lines.append("devices=%s" % devs)
-    lines.append("model in=%dx%d (NCHW uint8)" % (det.in_w, det.in_h))
+    if det.backend == "onnx":
+        lines.append("backend=onnxruntime cpu ort=%s" % drv[1])
+        lines.append("model in=%dx%d (NCHW float32 /255, 0-1)" % (det.in_w, det.in_h))
+    else:
+        lines.append("rknn api=%s drv=%s" % (api, drv))
+        lines.append("devices=%s" % devs)
+        lines.append("model in=%dx%d (NCHW uint8)" % (det.in_w, det.in_h))
 
     # 取 1 帧做真实推理（无帧源则零输入仅验链路 + perf）
     import numpy as np
@@ -185,7 +210,7 @@ def selfcheck(cfgd, frame_path=None):
         lines.append("  box 1024x768 (%d,%d %dx%d conf=%.3f)"
                      % (int(b[0]), int(b[1]), int(b[2]), int(b[3]), b[4]))
     det.release()
-    if not devs:
+    if det.backend != "onnx" and not devs:
         ok = False
         lines.append("WARNING: no NPU device reported")
     return ok, lines
