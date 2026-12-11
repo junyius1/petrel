@@ -9,8 +9,10 @@ detector 已切换至 **ONNX Runtime CPU 推理**降级路线，全链路（检�
 `npu_transfer_proxy`）已停并 mask，消除 ~67% 的无效 CPU 占用，系统 load
 从 ~12 降至 ~4。
 
-**当前生产状态（2026-12-11 13:2x 实证）：稳定。** NPU 硬件修复/更换前，
-`npu-S11` 保持 masked，detector 保持 `.onnx` 模型。
+**当前生产状态（2026-12-12 01:24 起）：detector 已切回 `.rknn`/NPU**
+（散热改进后 30000 帧高负载烤机 0 错误，见 §7；`detector.backend` 标记
+一键切换 NPU/CPU，commit 23a3f06）。2026-12-11 13:2x 时点的降级口径
+（`npu-S11` masked + `.onnx`）已作废；当日 07:54 的 -71 断连未再复发。
 
 ## 1. 时间线
 
@@ -153,9 +155,16 @@ ENOMEM；内存健康（total 1893 MB / used ~430 MB / available ~1340 MB / swap
 
   ### 7.4 遗留 / 待办
 
-  - **生产仍为 CPU ONNX 降级**（`.onnx`）。NPU 已验证存活，是否切回
-    `.rknn` 由用户决策（`npu_reboot_threshold=999` 也待一并归 3）。
-    切回前建议再观察一夜（当前 `npu-S11` 为复测手动拉起，开机自启
-    已恢复 active）。
+  - **生产已切回 RKNN**（2026-12-12 01:24，用户指令）：新增后端标记
+    `detector.backend`（`rknn`/`onnx` 一键切换，`main.resolve_model`，
+    commit 23a3f06），`config.local.yaml` 置 `backend: rknn` + 模型回
+    `.rknn`，`npu_reboot_threshold` 999→3，清空 hang state（备份
+    `.bak-onnx-*`），双 detector 以 `.rknn` 重启、NPU 后端运行正常。
+    `npu-S11` 为复测手动 unmask 拉起（开机自启已恢复 active）。
   - 当日 22:46 的重启是**人工 `sudo /sbin/reboot`（本地 tty2）**，
     非热保护/非 NPU hang 自动重启（journal 实证），勿归因于散热。
+  - **新故障（2026-12-12 ~01:22，独立于 NPU）**：RGB 相机（EP17WD，
+    usb 5-1）USB 断连重枚举后 `VIDIOC_STREAMON: Protocol error`
+    （petrel-pipe-rgb 反复重连失败、ffmpeg 直接抓流同样报错、USB
+    软复位无效）→ RGB 路 detector 无帧可检（NIR 路正常 29.9fps）。
+    处置：拔插 RGB 相机 USB / 检查供电；持续则报修相机。
