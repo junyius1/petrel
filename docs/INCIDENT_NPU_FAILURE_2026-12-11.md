@@ -111,3 +111,51 @@ ENOMEM；内存健康（total 1893 MB / used ~430 MB / available ~1340 MB / swap
 - Round 8 soak 数据与 `/tmp` 内 Probe-2 部署因重启循环丢失（`/tmp` 易失），
   最终 soak 报告需包含本节事故时间线；稳定后补一轮新 soak。
 - 硬件报修材料：§2 内核日志 + 故障时间线（§1）。
+
+  ## 7. 2026-12-11 晚 复测：散热改进后 NPU 高负载烤机（推翻 §2 硬件结论）
+
+  **用户改进散热后要求复测"RKNN 跑 YOLO 会不会死"。结论：NPU 未死，
+  30000 帧高占空比烤机 0 错误、0 重启，"需硬件更换/RMA"（§2/§5）在
+  当前散热状态下不成立。当日 07:54 的 -71 断连为一次性事件（热致），
+  复测全程未复发。**
+
+  ### 7.1 设备状态（复测前，22:46 手动重启后）
+
+  - `npu-S11` 由 masked 恢复为 active（unmask + start，重刷固件 + 拉
+    `npu_transfer_proxy`），ntb 设备 `0123456789ABCDEF` 枚举，
+    `--selfcheck --model .rknn` 通过：NPU run 13.6ms。
+  - **生产 detector 仍跑 `.onnx`（CPU）**——复测只验证 NPU 存活，
+    未切回生产（见 §7.4 待办）。
+
+  ### 7.2 烤机结果（`scripts/hwprobe/npu_burn.py`，日志 `/userdata/nputest/burn.log`）
+
+  | 项 | 值 |
+  |---|---|
+  | 帧数 | 30000 / 30000 ok，**0 错误**，`SUMMARY ... DONE_OK` |
+  | 墙钟 | 1332.7s（~22min），e2e 22.5 fps |
+  | NPU run | 13.3–13.6ms 恒定（perf_run），无退化 |
+  | soc-thermal | 42–48°C（稳态），gpu 40–43°C |
+  | 重启/hang | 0；`npu_hang.json` 无新增（仍为当日 09:38 的 10 条旧记录） |
+  | dmesg | NPU 口（usb 4-1）烤机窗口内 **0 条** disconnect / -71；
+    仅开机 6–19s 固件自举期间的正常重枚举（error -71×1 发生在
+    t=8.4s boot，非负载期） |
+
+  ### 7.3 负载口径（为什么这次是"真烤"）
+
+  - 生产 `rknn_bind.infer` 路径 e2e ~657ms/帧，其中 **NPU 只占 13.4ms
+    （占空比 ~2%）**，其余是 Python 层 921KB 输入拷贝（~463ms，
+    ctypes 逐元素赋值）——naive stress 只压得动 CPU 压不动 NPU。
+  - `npu_burn.py` 用常量输入 `memmove` 一次 + 每帧完整复刻生产 API 序列
+    （每帧新建 input/output 结构体——驱动契约：`inputs_set` 必须与 `run`
+    每帧配对，跨帧复用结构体实测会卡死在 `outputs_get`），e2e 降至
+    ~44ms，NPU 占空比 ~30%、22fps 持续 22min。
+  - 期间 SoC 仅 42–48°C：**新散热足够**，NPU 远未触及降频/热保护区。
+
+  ### 7.4 遗留 / 待办
+
+  - **生产仍为 CPU ONNX 降级**（`.onnx`）。NPU 已验证存活，是否切回
+    `.rknn` 由用户决策（`npu_reboot_threshold=999` 也待一并归 3）。
+    切回前建议再观察一夜（当前 `npu-S11` 为复测手动拉起，开机自启
+    已恢复 active）。
+  - 当日 22:46 的重启是**人工 `sudo /sbin/reboot`（本地 tty2）**，
+    非热保护/非 NPU hang 自动重启（journal 实证），勿归因于散热。
