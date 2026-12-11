@@ -717,6 +717,22 @@ int hwpipe_latest_nv12(const hwpipe_t *p, uint8_t *dst, size_t dst_sz) {
     return 0;
 }
 
+/* V1.1 RTSP（Probe-3/P9.6）：最近一帧**绘框后**的 640x480 NV12（nv12_bo
+ * 编码前状态：检测框 + 时间戳水印已烧入）。与 request_frame 的 down_bo
+ * 互补：RTSP 流要的是与录像同源的"带框"画面。
+ * 竞态说明：pipe 单线程 poll 模型（feed 与 UDS 处理同线程、RGA/MPP 均
+ * 同步调用），memcpy 时 nv12_bo 不会被并发写入。要求采集分辨率恰为
+ * 640x480（V1.1 定案）；首帧编码前（frames_enc==0）拒绝。 */
+int hwpipe_latest_overlay_nv12(const hwpipe_t *p, uint8_t *dst, size_t dst_sz) {
+    if (!p || !dst) return -1;
+    if (p->w != 640 || p->h != 480) return -1;
+    if (p->frames_enc == 0) return -1;
+    if (dst_sz < (size_t)640 * 480 * 3 / 2) return -1;
+    __clear_cache(p->nv12_bo.ptr, (char *)p->nv12_bo.ptr + p->nv12_bo.size);
+    memcpy(dst, p->nv12_bo.ptr, 640 * 480 * 3 / 2);
+    return 0;
+}
+
 int hwpipe_width(const hwpipe_t *p) { return p ? p->w : 0; }
 int hwpipe_height(const hwpipe_t *p) { return p ? p->h : 0; }
 

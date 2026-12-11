@@ -46,6 +46,12 @@ typedef struct {
     struct timespec t_open;    /* 本段连接起始 */
     struct timespec t_last_frame;
     int    have_last;
+    /* V1.1 Probe-3：最近一帧的双时间戳（PRT_REQUEST_OVERLAY 应答头）。
+     * t_v4l2_frame = v4l2_buffer.timestamp（驱动硬件时间戳，帧采集时刻）；
+     * t_rt_frame   = DQBUF 返回时刻的 CLOCK_REALTIME（主机墙钟，与 detector/
+     * rtsp 同一时钟域，可直接算 RTT/配对延迟）。 */
+    struct timespec t_v4l2_frame;
+    struct timespec t_rt_frame;
 
     /* 看门狗：超过该毫秒数无新帧视为断连 */
     int    watchdog_ms;

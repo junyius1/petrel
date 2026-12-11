@@ -48,6 +48,7 @@ PRT_START_REC     = 3
 PRT_STOP_REC      = 4
 PRT_STATS         = 5
 PRT_PING          = 6
+PRT_REQUEST_OVERLAY = 7
 
 PRT_SOCKET_DIR = "/run/petrel"
 
@@ -55,6 +56,10 @@ _HEADER = struct.Struct(">BI")  # type(1B) + length(4B BE)
 
 #: request_frame 正常应答的裸 NV12 字节数（640x480 NV12）
 REQUEST_FRAME_NV12_SIZE = 640 * 480 * 3 // 2
+
+#: request_overlay 正常应答 = 8B ts_v4l2_ns(BE) + 8B ts_realtime_ns(BE) + NV12
+REQUEST_OVERLAY_HDR_SIZE = 16
+REQUEST_OVERLAY_SIZE = REQUEST_OVERLAY_HDR_SIZE + REQUEST_FRAME_NV12_SIZE
 
 
 def socket_path(cam):
@@ -138,6 +143,26 @@ class PipeClient(object):
             if len(data) != REQUEST_FRAME_NV12_SIZE:
                 resp = json.loads(data.decode("utf-8")) if data else {}
                 raise PipeError(resp.get("error", "bad frame payload"), resp)
+            return data
+        finally:
+            s.close()
+
+    def request_overlay(self, timeout=None):
+        """拉最新**绘框后** 640x480 NV12（V1.1 RTSP，Probe-3/P9.6）。
+        成功返回 16B 头 (ts_v4l2_ns u64be + ts_realtime_ns u64be, ns 直存)
+        + 460800B NV12，共 REQUEST_OVERLAY_SIZE 字节；失败抛 PipeError。"""
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout or self.timeout)
+        try:
+            s.connect(socket_path(self.cam))
+            s.sendall(encode(PRT_REQUEST_OVERLAY, {}))
+            t, data = recv_msg_raw(s)
+            if t != PRT_REQUEST_OVERLAY:
+                raise ProtocolError("type mismatch: sent %d got %d"
+                                    % (PRT_REQUEST_OVERLAY, t))
+            if len(data) != REQUEST_OVERLAY_SIZE:
+                resp = json.loads(data.decode("utf-8")) if data else {}
+                raise PipeError(resp.get("error", "bad overlay payload"), resp)
             return data
         finally:
             s.close()

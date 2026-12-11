@@ -271,6 +271,15 @@ int v4l2_cap_dqbuf(v4l2_cap_t *cap) {
     ts_now(&cap->t_last_frame);
     cap->have_last = 1;
     cap->latest_idx = b.index;
+    /* V1.1：双时间戳（V4L2 硬件 ts + 主机 REALTIME，PRT_REQUEST_OVERLAY 用）。
+     * b.timestamp 是 struct timeval（tv_sec + tv_usec，微秒）-> 转 timespec ns。 */
+    cap->t_v4l2_frame.tv_sec = (long)(b.timestamp.tv_sec);
+    cap->t_v4l2_frame.tv_nsec = (long)(b.timestamp.tv_usec * 1000);
+    {
+        struct timespec rt;
+        clock_gettime(CLOCK_REALTIME, &rt);
+        cap->t_rt_frame = rt;
+    }
 
     /* P3：DQBUF 与 QBUF 之间交给消费侧（hwpipe 解码）。
      * 背压：busy 超限（>1）时跳过本帧（留在驱动队列 → V4L2 自然丢帧），

@@ -57,6 +57,9 @@ void hwpipe_set_packet_cb(hwpipe_t *p, hwpipe_packet_cb cb, void *user);
  * 返回字节数；尚未产出时 0。 */
 size_t hwpipe_enc_hdr(const hwpipe_t *p, uint8_t *dst, size_t dst_sz);
 int  hwpipe_latest_nv12(const hwpipe_t *p, uint8_t *dst, size_t dst_sz);
+/* 最近一帧**绘框后**的 640x480 NV12（request_overlay 用；见 .c 注释）。
+ * 返回 0 成功；-1 不支持的采集分辨率 / 尚无编码帧。 */
+int  hwpipe_latest_overlay_nv12(const hwpipe_t *p, uint8_t *dst, size_t dst_sz);
 
 /* 最近一帧的 NV12 宽度（request_frame 降采样源尺寸，= 采集分辨率）。 */
 int  hwpipe_width(const hwpipe_t *p);

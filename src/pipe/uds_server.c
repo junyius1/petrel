@@ -304,6 +304,46 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
         reply_raw(cfd, PRT_REQUEST_FRAME, nv12_buf, sizeof nv12_buf);
         break;
     }
+    case PRT_REQUEST_OVERLAY: {
+        /* V1.1 RTSP（Probe-3/P9.6）：拉**绘框后** 640x480 NV12。
+         * 应答 = 16B 头（u64be ts_v4l2_ns + u64be ts_realtime_ns）+ 460800B NV12。
+         * 双时间戳：ts_v4l2 = 驱动硬件采集时刻（帧身份）；ts_realtime =
+         * DQBUF 返回的主机 CLOCK_REALTIME（与 rtsp 同钟域，算端到端延迟）。
+         * stale 拒绝语义同 REQUEST_FRAME（相机断流时不得回喂死帧）。 */
+        if (!pipe) {
+            reply_json(cfd, PRT_REQUEST_OVERLAY, 0, "pipeline off", NULL);
+            break;
+        }
+        long fage = v4l2_cap_last_frame_age_ms(cap);
+        if (cap->fd < 0 || fage < 0 || fage > cap->watchdog_ms) {
+            char ferr[96];
+            snprintf(ferr, sizeof ferr, "frame stale: age=%ldms fd=%d",
+                     fage, (int)cap->fd);
+            reply_json(cfd, PRT_REQUEST_OVERLAY, 0, ferr, NULL);
+            break;
+        }
+        static uint8_t ov_buf[16 + 640 * 480 * 3 / 2];
+        if (hwpipe_latest_overlay_nv12(pipe, ov_buf + 16,
+                                       sizeof ov_buf - 16) != 0) {
+            reply_json(cfd, PRT_REQUEST_OVERLAY, 0, "no overlay frame yet", NULL);
+            break;
+        }
+        /* ns 直存（tv_sec*1e9 + tv_nsec，u64 可容纳 ~584 年） */
+        uint64_t tv = (uint64_t)cap->t_v4l2_frame.tv_sec * 1000000000ULL +
+                      (uint64_t)cap->t_v4l2_frame.tv_nsec;
+        uint64_t tr = (uint64_t)cap->t_rt_frame.tv_sec * 1000000000ULL +
+                      (uint64_t)cap->t_rt_frame.tv_nsec;
+        ov_buf[0] = (tv >> 56) & 0xff; ov_buf[1] = (tv >> 48) & 0xff;
+        ov_buf[2] = (tv >> 40) & 0xff; ov_buf[3] = (tv >> 32) & 0xff;
+        ov_buf[4] = (tv >> 24) & 0xff; ov_buf[5] = (tv >> 16) & 0xff;
+        ov_buf[6] = (tv >> 8) & 0xff;   ov_buf[7] = tv & 0xff;
+        ov_buf[8] = (tr >> 56) & 0xff; ov_buf[9] = (tr >> 48) & 0xff;
+        ov_buf[10] = (tr >> 40) & 0xff; ov_buf[11] = (tr >> 32) & 0xff;
+        ov_buf[12] = (tr >> 24) & 0xff; ov_buf[13] = (tr >> 16) & 0xff;
+        ov_buf[14] = (tr >> 8) & 0xff;  ov_buf[15] = tr & 0xff;
+        reply_raw(cfd, PRT_REQUEST_OVERLAY, ov_buf, sizeof ov_buf);
+        break;
+    }
     case PRT_START_REC: {
         if (!rec) {
             reply_json(cfd, PRT_START_REC, 0, "recorder unavailable", NULL);

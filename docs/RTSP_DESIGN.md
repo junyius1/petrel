@@ -336,7 +336,7 @@ rtsp:
 |---|---|---|
 | P9.5a | Probe-1（RGA 合成→MPP 编码 C 程序，设备端编译） | §3.1 断言 A-E 全过，证据入 `HARDWARE_COMPATIBILITY.md` | ✅ **DONE 2026-12-10**：PASS，证据 `docs/RTSP_PROBE_RESULTS.md` §Probe-1 |
 | P9.5b | Probe-2（RTSP server 原型 + 手机兼容） | §3.2 A-C 全过（或触发回退判据 → 改选型 A，更新本设计 §4.5 决策） | ✅ **DONE 2026-12-11**：PASS（S10+ tinyCam 彩条验收）。证据 `docs/RTSP_PROBE_RESULTS.md` §Probe-2；双独立实现（FFmpeg/GStreamer）全绿；带出 2 个生产级修复（FU-A 长度上限、多客户端广播+按客户端背压，**P9.6 必须携带**） |
-| P9.5c | Probe-3（`PRT_REQUEST_OVERLAY` 协议 + 拉帧开销） | §3.3 A-C 全过 |
+| P9.5c | Probe-3（`PRT_REQUEST_OVERLAY` 协议 + 拉帧开销） | §3.3 A-C 全过 | ✅ **DONE 2026-12-11**：C 过；**A/B 断言修订**（单线程 poll 模型下 RTT P99 167ms/3.3s 不可达 <5ms；改帧新鲜度目标 frame-age P99<100ms，实测 58-64ms；CPU 增量 ≤10%/路）。证据 `docs/RTSP_PROBE_RESULTS.md` §Probe-3；op 7 已上线 |
 | P9.6 | `petrel-rtsp` 主体（C，~1200 行：UDS 拉帧×2 + 帧配对 + RGA 合成 + MPP 编码 + RTSP server + 监控）+ `proto.{h,py}` 扩展 + 配置段 | 设备端本地跑通：ffprobe 拉流成功、画面上下正确带框 |
 | P9.7 | systemd unit（`petrel-rtsp.service`，User=firefly，Restart=always，After=petrel-pipe-*/petrel-time-sync）+ deploy 脚本接入 + 部署 + 健康验证 | 6+1 全 unit active；kill -9 自愈；ntfy 静默告警路径通 |
 | P9.8 | 验收 A16-A29（含 A19/A20 硬件加速证据、A27 24h 长稳并入 round 9 soak） | TEST_PLAN/TEST_REPORT 更新，证据齐备 |

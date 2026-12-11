@@ -36,6 +36,7 @@ def test_message_type_constants_match():
         "PRT_STOP_REC": 4,
         "PRT_STATS": 5,
         "PRT_PING": 6,
+        "PRT_REQUEST_OVERLAY": 7,
     }
     assert c == expected, "C enum mismatch: %r" % c
     for k, v in expected.items():

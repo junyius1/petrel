@@ -31,6 +31,11 @@ enum {
     PRT_STOP_REC      = 4,  /* ctrl     -> pipe：停止录像（落 moov + 正式名）  */
     PRT_STATS         = 5,  /* any      -> pipe：采集/编码统计                 */
     PRT_PING          = 6,  /* any      -> pipe：存活探测                      */
+      PRT_REQUEST_OVERLAY = 7,/* rtsp     -> pipe：拉**绘框后**最新帧（V1.1 RTSP）
+                               * 裸二进制应答 = u64be ts_v4l2_ns + u64be ts_realtime_ns
+                               * + 640x480 NV12（460800B）：nv12_bo 编码前状态
+                               *（检测框 + 时间戳水印已烧入）。stale 帧拒绝语义
+                               * 同 PRT_REQUEST_FRAME（"frame stale" 错误串）。 */
 };
 
 #define PRT_SOCKET_DIR   "/run/petrel"          /* 运行期 socket 目录 */

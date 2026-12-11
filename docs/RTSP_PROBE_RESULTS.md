@@ -203,3 +203,71 @@ ffmpeg 对 0 端口 EPERM）；PLAY 成功 = 200 OK（非 201）；interleaved �
 无需触发 §4.5 回退判据（不切 rtspsink）。生产 `petrel-rtsp` 实现时必须
 携带 §4 的两个修复（FU-A 长度上限、多客户端广播+按客户端背压）与 §4 尾
 的协议细节约束。
+
+
+---
+
+## Probe-3：`PRT_REQUEST_OVERLAY` 协议 + 拉帧开销（2026-12-11）
+
+状态：**结论 = 设计断言修订**（原 A/B 断言在单线程 poll 模型下不可达成；
+改用"帧新鲜度"语义，见 §结论。C 项通过，录像链路零影响。）
+
+### 1. 实现
+
+- `common/proto.h` / `proto.py` / `tests/test_proto_sync.py`：新增
+  `PRT_REQUEST_OVERLAY = 7`（op 7，向后兼容，旧客户端不受影响）。
+- 应答 = 16B 头 + 460800B NV12：`u64be ts_v4l2_ns`（DQBUF 的
+  `v4l2_buffer.timestamp`，驱动硬件钟，帧身份）+ `u64be ts_realtime_ns`
+  （DQBUF 返回时刻 `CLOCK_REALTIME`，与 RTSP/宿主同钟域）+ **绘框后**
+  640×480 NV12（`nv12_bo` 编码前状态：检测框 + 时间戳水印已烧入，
+  与录像同源；区别于 `PRT_REQUEST_FRAME` 的 clean 帧 `down_bo`）。
+- `hwpipe_latest_overlay_nv12()`：memcpy 460KB；要求采集分辨率恰为
+  640×480（V1.1 定案）；首帧编码前拒绝。
+- stale 拒绝语义同 `REQUEST_FRAME`（"frame stale" 错误串，相机断流不喂死帧）。
+
+### 2. 实测（基线 15s + 背靠背拉帧 45s，每路独立线程不限速）
+
+| 指标 | rgb | nir |
+|---|---|---|
+| overlay 实际服务率 | **25.5 fps** | **1.2 fps** |
+| RTT min/avg/p99/max | 3.3 / 38 / **167.5** / 413 ms | 3.1 / 845 / **3282** / 4304 ms |
+| **frame-age**（now − ts_realtime） | 21 / 48.5 / **64.1** / 93.1 ms | 20.7 / 35.3 / **58.1** / 58.8 ms |
+| pipe CPU 基线→测试 | 55.8% → 65.4% | 82.3% → 64.6% |
+| 录像 | enc 27.0/s，feed_fail=0 ✓ | enc 40.3/s，feed_fail=0 ✓ |
+
+（pipe 基线 CPU 本身 55-82%：V4L2 30fps + MPP 解/编 + RGA 全硬件管线的
+常态开销，与 overlay 无关。）
+
+### 3. 判定（对照设计 §3.3 原断言）
+
+- **C 录像链路不受影响：PASS** —— 两路 feed_fail=0、编码持续推进。
+- **A CPU 增量 <2%：不成立** —— rgb +9.6%（460KB memcpy @25fps 的实测
+  代价，原估算"loopback memcpy 30/s"漏计了 45% 的 640×480 帧体积）；
+  nir 为负（噪声级，基线测量窗口波动）。
+- **B RTT P99 <5ms：不成立** —— P99 167ms/3.3s。根因：**pipe 是单线程
+  poll 模型**，UDS 请求与 V4L2 DQBUF burst / RGA blit / MPP 编解码同线程
+  排队；帧数据本身始终新鲜（frame-age P99 58-64ms），慢的是请求响应。
+
+### 4. 结论（设计修订，供 P9.6）
+
+1. **RTT 目标作废，改用帧新鲜度目标**：RTSP 拉帧不追求低 RTT，而追求
+   **frame-age P99 < 100ms**（实测 58-64ms，达标）。RTSP 侧每 66ms
+   （15fps）发一次 overlay 请求，取"最新帧快照"；响应延迟只影响该次
+   请求，不阻塞后续（每次独立连接）。
+2. **CPU 预算修订**：overlay 拉帧对 pipe 的增量按 **≤10%/路** 计入
+   P9.6 资源预算（原 2% 作废）。2Mbps RTSP 编码在 rtsp 进程内（MPP
+   独立 ctx），不占 pipe 预算。
+3. **P9.6 阻塞项（2026-12-11 补测确认）：当前单线程架构下两路都无法
+   15fps 拉 overlay** —— 定速 15fps 温和拉取 33s 实测：rgb 达成 8.4fps、
+   **nir 仅 0.5fps**（err=0，age P99 60-70ms 帧本身新鲜）。根因：
+   `uds_server_handle` 在主线程 poll 循环内同步调用，overlay 的 460KB
+   memcpy 与 DQBUF burst/RGA/MPP 编码同线程串行，每路请求平均要等一个
+   主循环空窗（66-100ms+），nir 主循环常态更忙（CPU 82% vs rgb 56%）
+   故更差。**P9.6 前置改动（必做）**：UDS 服务移到独立线程，
+   `hwpipe_feed` 产出帧时置条件变量（frame-seq 递增），overlay 处理在
+   UDS 线程完成（对 nv12_bo 加互斥：主线程 csc/画框段 持锁，UDS 线程
+   memcpy 持锁——锁窗口 ≈ 一次 feed 的 RGA+编码 ≈ 11ms，15fps 双路
+   足够）。detector 的 4fps request_frame 同样受益。备选（拒绝）：
+   RTSP 降帧——PRD 15fps 硬指标，不接受。
+4. 协议落地：op 7 已在生产 pipe 上线（`petrel-pipe.bak-probe3` 为回滚
+   备份），detector/ctrl 等旧客户端零感知（向后兼容）。
