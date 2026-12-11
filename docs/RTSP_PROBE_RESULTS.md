@@ -120,3 +120,86 @@ encode 错误、fd 热身后零增长、性能裕度充足（blit 1.25ms + enc 9
 15fps 预算 66ms）。**Probe-2 授权开始**（最小 RTSP server + S10+ 手机
 兼容性）。生产 `petrel-rtsp` 的 2-slot dst 轮转、固定 buffer 池、退出
 不 destroy 等实现约束见上 §3/§4/§5。
+
+
+---
+
+## Probe-2：RTSP server 兼容性原型（`probes/rtsp/probe2.c`，TCP INTERLEAVED + RFC 6184）
+
+状态：**PASS（2026-12-11，手机 S10+ 彩条验收通过）**
+
+### 1. 验证内容
+
+- 最小 RTSP server：OPTIONS/DESCRIBE/SETUP/PLAY/PAUSE/TEARDOWN，仅 TCP
+  interleaved（channel 0x00 视频），SDP 静态（H.264/96，640×960，15fps，
+  `profile-level-id=64c028`，sprop-parameter-sets 兜底）。
+- H.264 RTP payload：单 NALU ≤1386B 直接封装（12B 头），否则 FU-A 分片
+  （14B 头，chunk ≤1384B）；SPS/PPS 随 I 帧前置 + SDP config 双保险。
+- 源：Probe-1 编码包，按 15fps 循环；PLAY 从下一 IDR 起送。
+
+### 2. 宿主机验证（双独立实现，全绿）
+
+| 项 | FFmpeg (lavf 6.0) | GStreamer 1.24 rtspsrc |
+|---|---|---|
+| ffprobe 识别 | h264/High/640×960/yuv420p/15fps ✓ | — |
+| 25s 解码跨 loop wrap | 0 错（bytestream/corrupt/concealing 全 0） | — |
+| 20s 帧数 | 301（=15fps） | — |
+| 3×5s 重连 | 各 76 帧 | — |
+| 10s 拉流+depayload | — | 0 错（rtph264depay 严格解析通过） |
+| Annex-B 重组 | 340 RTP → 316 帧解码 0 错 | — |
+
+Wire 日志（单客户端 5 会话）：`OPTIONS→DESCRIBE→SETUP→PLAY(200)→TEARDOWN`
+全干净，0 个 4xx/5xx。
+
+### 3. 手机验收（S10+，192.168.31.129）
+
+**彩条源**（SMPTE 7 竖条，顶 shift=0 / 底 shift=3，时间 Y 脉冲）在 tinyCam
+正常显示：上下两组彩色竖条、色彩稳定无闪烁。整条链路
+（RGA 合成**含色度** → MPP 硬编**含 FU-A** → RTSP TCP 传输 → 手机解码）
+用真实彩色内容闭环。
+
+**验收判据修正（重要）**：Probe-1 原灰填充（Y 渐变、UV 恒 128）只能验证
+**亮度通路**——色度通路（MPP 读 UV 平面的 stride/偏移）灰测试流完全测不
+出，上真实彩色画面即花。2026-12-11 起 Probe-1 主循环改为 SMPTE 7 彩条
+（每列 Y/U/V 全不同），f=0 回读验证从"只验 Y"升级为 **Y+UV 双验**
+（实测：`top_Y=161 bot_Y=70 top_U=54 top_V=145 bot_U=240 bot_V=90`，全中）。
+
+### 4. 开发过程发现（两个生产级 bug，均被彩条流逼出，留档供 petrel-rtsp）
+
+1. **FU-A 分片长度上限算错（严重）**：`il_write` 上限 `FRAG_MAX`(1398) 是
+   *RTP 包*总长，但单包路径判据 `len<=FRAG_MAX`（12+len 越界）、FU-A chunk
+   上限 `FRAG_MAX-2`（14+chunk 越界）——任何 >1386B 的 NALU 全被 EINVAL
+   拒绝。灰度流 817B/AU 永不触发 FU-A，bug 潜伏；彩条流 2041B slice 全流
+   `WRITE_FAIL` 显形。**生产 RTP 组包：单包判据 `len<=FRAG_MAX-12`，
+   FU-A chunk `<=FRAG_MAX-14`。**
+2. **多客户端广播 + 按客户端背压**：tinyCam 同时开两条 RTSP 连接（预览+
+   播放器），旧"单播放器限制"对第二条回 454 → 播放器饿死。改：同一 AU
+   广播所有 playing 客户端，新客户端 `join_idr` 在下一 IDR 处加入（不重置
+   全局游标，已在播客户端 GOP 连续不破坏）。背压：慢客户端停读时旧逻辑
+   `il_write` 20ms 自旋卡死**整帧发送循环**拖垮所有客户端；改 `blocked_until`
+   该客户端单独跳帧 500ms，断连由 read 侧 r==0/READ_ERR 兜底。
+
+另（协议细节，前序轮次固化）：SETUP 无 interleaved → 461 是标准回退
+信号；`client_port` 缺失时 server 必须分配合法端口（RFC 2326 §10.8，
+ffmpeg 对 0 端口 EPERM）；PLAY 成功 = 200 OK（非 201）；interleaved 头
+严格 4 字节（6 字节版曾致 FFmpeg 整条流帧错位）；PLAY 后必须从 IDR 起送。
+
+### 5. 客户端兼容性记录
+
+| 客户端 | 结果 | 定性 |
+|---|---|---|
+| FFmpeg lavf 6.0 | ✅ 全过 | 服务端 TCP-interleaved 正确 |
+| GStreamer 1.24 rtspsrc | ✅ 全过 | 第二独立实现确认 |
+| tinyCam Monitor PRO（TCP） | ✅ 彩条正常 | **验收通过** |
+| VLC for Android 3.0.25 | ❌ | 客户端缺陷：URL `:rtsp-transport=tcp`
+  被 Live555 忽略、SETUP 恒发 UDP、461 后不回退 TCP（5 轮字节级 wire
+  证据，含 read hexdump）。与画面无关，非服务端问题 |
+| IP Camera Viewer | 灰源时"黑白闪烁" | 实为**正确渲染灰度测试源**
+  （见 §3 验收判据修正），非解码故障 |
+
+### 6. 结论
+
+**自研 RTSP（TCP INTERLEAVED + RFC 6184）与目标客户端兼容，P9.5b 通过**，
+无需触发 §4.5 回退判据（不切 rtspsink）。生产 `petrel-rtsp` 实现时必须
+携带 §4 的两个修复（FU-A 长度上限、多客户端广播+按客户端背压）与 §4 尾
+的协议细节约束。

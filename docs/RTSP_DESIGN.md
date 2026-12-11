@@ -271,9 +271,27 @@ dst NV12 640×960 ×2 slot（RGA 分配，c_RkRgaGetAllocBuffer，固定池零 a
 | 资源隔离 | 编码/合成/RTSP 同进程（RTSP 挂=整进程挂，systemd 拉起，秒级恢复） | 推流独立进程，编码仍需在合成进程 → 进程间还需传码流，复杂度反升 |
 | 多客户端 | 编码包 fan-out 到 N 客户端（V1 支持 ≤4） | rtspsink 原生多客户端 |
 
-**决策：主 B，Probe-2 手机兼容性不通过则切 A**（B 的 RTSP 实现若与
-tinyCam 的 SDP/时序兼容有出入，A 是零架构改动的回退——合成/编码不变，
-只把"码流消费者"从自研 server 换成 gst 管线）。
+**决策：主 B（已定案）**。Probe-2 于 2026-12-11 通过（S10+ tinyCam
+彩条验收，FFmpeg + GStreamer 双独立实现全绿，未触发回退判据），维持
+自研 C RTSP（TCP INTERLEAVED + RFC 6184）。回退路径（A：rtspsink）
+保留为文档备查。
+
+**P9.6 实现必须携带的 Probe-2 约束**（详见
+`docs/RTSP_PROBE_RESULTS.md` §Probe-2 §4，实测踩坑）：
+1. RTP 组包长度上限：`il_write` 上限是 *RTP 包*总长 `FRAG_MAX`；
+   单 NALU 直封判据 `len<=FRAG_MAX-12`（12B 头），FU-A chunk
+   `<=FRAG_MAX-14`（14B 头）。算错则 >1386B 的 NALU 全被拒——
+   2Mbps 实拍内容必现，灰/小流测不出。
+2. 多客户端广播：同一 AU 投所有 playing 客户端；新客户端 `join_idr`
+   在下一 IDR 处加入（不重置全局游标，不破坏已在播客户端 GOP 连续）。
+   tinyCam 实测同时开两条连接（预览+播放器），单播放器限制必饿死其一。
+3. 按客户端背压：某客户端 `il_write` EAGAIN 到限 → 仅该客户端
+   `blocked_until=now+500ms` 跳帧重试，**不得**阻塞整帧发送循环
+   （旧实现 20ms 自旋会拖垮所有客户端）。断连由 read 侧 r==0/READ_ERR
+   兜底，背压本身不踢人。
+4. 协议细节：SETUP 无 interleaved → 461（标准回退信号）；client_port
+   缺失时 server 必须分配合法端口（RFC 2326 §10.8）；PLAY 成功 =
+   200 OK（非 201）；interleaved 头严格 4 字节；PLAY 后从 IDR 起送。
 
 ### 4.6 监控（PRD §16.8）
 
@@ -317,7 +335,7 @@ rtsp:
 | 阶段 | 内容 | 退出条件 |
 |---|---|---|
 | P9.5a | Probe-1（RGA 合成→MPP 编码 C 程序，设备端编译） | §3.1 断言 A-E 全过，证据入 `HARDWARE_COMPATIBILITY.md` | ✅ **DONE 2026-12-10**：PASS，证据 `docs/RTSP_PROBE_RESULTS.md` §Probe-1 |
-| P9.5b | Probe-2（RTSP server 原型 + 手机兼容） | §3.2 A-C 全过（或触发回退判据 → 改选型 A，更新本设计 §4.5 决策） |
+| P9.5b | Probe-2（RTSP server 原型 + 手机兼容） | §3.2 A-C 全过（或触发回退判据 → 改选型 A，更新本设计 §4.5 决策） | ✅ **DONE 2026-12-11**：PASS（S10+ tinyCam 彩条验收）。证据 `docs/RTSP_PROBE_RESULTS.md` §Probe-2；双独立实现（FFmpeg/GStreamer）全绿；带出 2 个生产级修复（FU-A 长度上限、多客户端广播+按客户端背压，**P9.6 必须携带**） |
 | P9.5c | Probe-3（`PRT_REQUEST_OVERLAY` 协议 + 拉帧开销） | §3.3 A-C 全过 |
 | P9.6 | `petrel-rtsp` 主体（C，~1200 行：UDS 拉帧×2 + 帧配对 + RGA 合成 + MPP 编码 + RTSP server + 监控）+ `proto.{h,py}` 扩展 + 配置段 | 设备端本地跑通：ffprobe 拉流成功、画面上下正确带框 |
 | P9.7 | systemd unit（`petrel-rtsp.service`，User=firefly，Restart=always，After=petrel-pipe-*/petrel-time-sync）+ deploy 脚本接入 + 部署 + 健康验证 | 6+1 全 unit active；kill -9 自愈；ntfy 静默告警路径通 |

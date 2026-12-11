@@ -93,6 +93,47 @@ static void fill_nv12(uint8_t *base, int w, int h, uint8_t y0) {
     __clear_cache((char*)y, (char*)(y + ysz + uv_pairs * 2));
 }
 
+/* 7 竖彩条（Y/U/V 七列互不相同，BT.601 限幅 Y 16-235 / CbCr 16-240）。
+ * 2026-12-11：旧灰填充（UV 恒 128）只能验证亮度通路；彩条每列 Y/U/V
+ * 全不同 -> 色度通路首次被验证（MPP/RGA 若 UV 平面 stride/偏移错，
+ * 灰条测不出，彩条必花/偏色）。Cb/Cr 中性点是 128（不是 16），
+ * 故各色实际色调见首帧截图留档，此处不标具体色名。
+ * shift：左起条索引偏移（顶 0 / 底 3，上下半区同位置颜色不同，一眼可辨）。
+ * yoff：时间 Y 脉冲（16..39），防 H.264 判静态；Y 封顶 240。 */
+static const struct { uint8_t y, u, v; } bars7[7] = {
+    {235,  16,  16},  /* 0 */
+    {212, 111,  94},  /* 1 */
+    {195,  73,  96},  /* 2 */
+    {145,  54, 145},  /* 3 */
+    {195,  16, 233},  /* 4 */
+    { 82, 171,  16},  /* 5 */
+    { 54, 240,  90},  /* 6 */
+};
+static void fill_nv12_bars(uint8_t *base, int w, int h, int shift, int yoff) {
+    uint8_t *y = base;
+    uint8_t *uv = base + (size_t)w * h;
+    int barw = w / 7;
+    for (int row = 0; row < h; row++) {
+        uint8_t *yr = y + (size_t)row * w;
+        for (int x = 0; x < w; x++) {
+            int bi = x / barw; if (bi > 6) bi = 6;
+            int idx = (bi + shift) % 7;
+            int yy = bars7[idx].y + yoff;
+            yr[x] = (uint8_t)(yy > 240 ? 240 : yy);
+        }
+    }
+    for (int row = 0; row < h / 2; row++) {
+        uint8_t *ur = uv + (size_t)row * w;      /* UV 行步长 = w 字节 */
+        for (int x = 0; x < w / 2; x++) {
+            int bi = (2 * x) / barw; if (bi > 6) bi = 6;
+            int idx = (bi + shift) % 7;
+            ur[2 * x]     = bars7[idx].u;
+            ur[2 * x + 1] = bars7[idx].v;
+        }
+    }
+    __clear_cache((char*)y, (char*)(y + (size_t)w * h * 3 / 2));
+}
+
 /* 编码上下文（与生产 hwpipe E1 模式对齐：EXT_DMA import + 固定 3 槽出包） */
 struct enc {
     MppCtx ctx; MppApi *mpi;
@@ -276,10 +317,11 @@ int main(int argc, char **argv) {
             printf("[p] f=%d fd_now=%d\n", f, fd_count());
         }
         /* 图案渐变（避免 H.264 判静态） */
-        uint8_t yA_f = (uint8_t)(40 + (f * 7) % 180);
-        uint8_t yB_f = (uint8_t)(40 + (f * 5) % 120);
-        fill_nv12((uint8_t*)srcA.ptr, SRC_W, SRC_H, yA_f);
-        fill_nv12((uint8_t*)srcB.ptr, SRC_W, SRC_H, yB_f);
+        /* 彩条图案（2026-12-11：灰填充 -> SMPTE 7 彩条，色度通路首次被
+         * 验证）；时间 Y 脉冲防静态。顶 shift=0 / 底 shift=3。 */
+        int yoff = 16 + (f * 9) % 24;
+        fill_nv12_bars((uint8_t*)srcA.ptr, SRC_W, SRC_H, 0, yoff);
+        fill_nv12_bars((uint8_t*)srcB.ptr, SRC_W, SRC_H, 3, yoff);
 
         /* RGA 合成：srcA → 上半 (0,0)，srcB → 下半 (0,SRC_H) */
         rga_info_t si = {0}, di = {0};
@@ -308,15 +350,28 @@ int main(int argc, char **argv) {
         if (f == 0) {
             __clear_cache((char*)dst.ptr, (char*)dst.ptr + dst.size);
             uint8_t *dy = (uint8_t*)dst.ptr;
+            /* 中心 x=320 -> 条 idx=3（顶 shift=0 -> bars7[3]；底 shift=3
+             * -> bars7[(3+3)%7]=bars7[6]）。UV：中心 x=320 对应
+             * UV 列 160 对 = 字节偏移 320；顶 UV 行 120（240/2），
+             * 底 UV 行 360（480/2+240/2）。Y 与 UV 全验（色度通路）。 */
             int top = dy[240 * OUT_W + 320];
             int bot = dy[(size_t)OUT_W * SRC_H + 240 * OUT_W + 320];
-            printf("[probe1] verify: top_Y=%d (want ~%d) bot_Y=%d (want ~%d)\n",
-                   top, yA_f, bot, yB_f);
-            if (abs(top - yA_f) > 4 || abs(bot - yB_f) > 4) {
-                fprintf(stderr, "[probe1] VERIFY FAIL: 合成结果与预期不符\n");
+            uint8_t *duv = dy + (size_t)OUT_W * OUT_H;
+            int topU = duv[120 * OUT_W + 320], topV = duv[120 * OUT_W + 321];
+            int botU = duv[360 * OUT_W + 320], botV = duv[360 * OUT_W + 321];
+            int top_want = bars7[3].y + yoff, bot_want = bars7[6].y + yoff;
+            printf("[probe1] verify: top_Y=%d(want ~%d) bot_Y=%d(want ~%d) "
+                   "top_U=%d(want %d) top_V=%d(want %d) bot_U=%d(want %d) bot_V=%d(want %d)\n",
+                   top, top_want, bot, bot_want,
+                   topU, bars7[3].u, topV, bars7[3].v,
+                   botU, bars7[6].u, botV, bars7[6].v);
+            if (abs(top - top_want) > 4 || abs(bot - bot_want) > 4 ||
+                abs(topU - bars7[3].u) > 4 || abs(topV - bars7[3].v) > 4 ||
+                abs(botU - bars7[6].u) > 4 || abs(botV - bars7[6].v) > 4) {
+                fprintf(stderr, "[probe1] VERIFY FAIL: 合成结果（Y 或 UV）与预期不符\n");
                 return 5;
             }
-            printf("[probe1] composition verify OK\n");
+            printf("[probe1] composition verify OK (Y+UV)\n");
         }
 
         /* MPP 编码（E1：src 帧直接编码，fd 已在 init 时 import） */
