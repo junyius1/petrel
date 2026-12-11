@@ -542,12 +542,17 @@ def notify_event(notifier, action, arg, cam, vboxes, t_ev_start, log):
 # live 主循环
 # ----------------------------------------------------------------------------
 def run_live(cam, cfg_path, stop_evt, log):
-    from main import Detector
+    from main import Detector, resolve_model
     import proto
     from proto import PipeClient, PipeError
 
     dsec, esec, nsec = load_sections(cfg_path, "detector", "event", "ntfy")
-    model = dsec.get("model")
+    try:
+        # 后端标记：backend 取 rknn/onnx 时决定实际跑哪个模型（见 main.resolve_model）
+        model = resolve_model(dsec.get("model"), dsec)
+    except ValueError as e:
+        log("FATAL: %s" % e)
+        return 2
     if not model or not os.path.exists(model):
         log("FATAL: model missing: %s" % model)
         return 2
@@ -764,12 +769,16 @@ def load_npz_frames(path):
 
 
 def run_replay(cam, cfg_path, npz_paths, step_s, log):
-    from main import Detector
+    from main import Detector, resolve_model
     import proto
     from proto import PipeClient
 
     dsec, esec, nsec = load_sections(cfg_path, "detector", "event", "ntfy")
-    model = dsec.get("model")
+    try:
+        model = resolve_model(dsec.get("model"), dsec)
+    except ValueError as e:
+        log("FATAL: %s" % e)
+        return 2
     if not model or not os.path.exists(model):
         log("FATAL: model missing: %s" % model)
         return 2
@@ -997,4 +1006,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    sys.exit(main())
     sys.exit(main())

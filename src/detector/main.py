@@ -38,6 +38,40 @@ def load_config(path):
     return cfg.get("detector", {}) or {}
 
 
+def resolve_model(model, dsec):
+    """按后端标记解析实际模型路径（2026-12-11，NPU 复测通过后的切换开关）。
+
+    配置（detector 段）：
+      backend: rknn | onnx | auto        # 标记：取 rknn 跑 NPU、取 onnx 跑 CPU
+      models: {rknn: <path>, onnx: <path>}   # 可选；缺省回退单键 model
+    规则：
+    - backend 缺省/"auto"：沿用旧行为，直接用 model 键、按扩展名选后端
+      （.rknn -> RKNN NPU，.onnx -> ONNX Runtime CPU）。
+    - backend 显式指定：优先取 models.<backend>；无 models 段回退 model 键，
+      且其扩展名必须与 backend 一致（rknn 配 .onnx 之类直接报错，防误配）。
+    返回解析后的路径；路径为空由调用方按 "model MISSING" 处理。
+    下游（Detector 后端选择、live.py is_npu 门控）一律按返回路径的扩展名，
+    因此解析正确则行为正确。"""
+    def _ext(p):
+        return ".onnx" if (p or "").endswith(".onnx") else ".rknn"
+    backend = dsec.get("backend") if isinstance(dsec, dict) else None
+    backend = (str(backend).strip().lower() if backend is not None else "auto")
+    if not backend:
+        backend = "auto"
+    if backend == "auto":
+        return model
+    if backend not in ("rknn", "onnx"):
+        raise ValueError("detector.backend 非法值: %r（应为 rknn / onnx / auto）" % backend)
+    models = (dsec.get("models") if isinstance(dsec, dict) else None) or {}
+    p = models.get(backend) or model
+    if not p:
+        raise ValueError("backend=%s 但未配置模型：需 detector.models.%s 或 detector.model"
+                         % (backend, backend))
+    want = ".onnx" if backend == "onnx" else ".rknn"
+    if _ext(p) != want:
+        raise ValueError("backend=%s 与模型扩展名不符: %s（期望 %s）" % (backend, p, want))
+    return p
+
 def detector_cfg(cfg):
     """归一化 detector 段为带默认值的 dict。"""
     d = dict(cfg)
@@ -51,6 +85,8 @@ def detector_cfg(cfg):
     d.setdefault("max_det", 30)
     npu = d.get("npu", {}) or {}
     d["rpath"] = npu.get("rpath", "/usr/lib")
+    # 后端标记解析：backend 取 rknn/onnx 时决定实际跑哪个模型（见 resolve_model）
+    d["model"] = resolve_model(d.get("model"), d)
     return d
 
 
@@ -280,7 +316,8 @@ def main(argv=None):
         cfgd["model"] = args.model
 
     print("petrel-detector: ready (P2)")
-    print("  backend : RKNN 1.x on RK1808 NPU (PCIe) via librknn_api.so [ctypes]")
+    print("  backend : %s (RKNN 1.x on RK1808 NPU / ONNX Runtime CPU, 按模型扩展名)"
+          % (cfgd.get("backend") or "auto"))
     print("  model   : %s" % cfgd["model"])
     print("  input   : %sx%s uint8 NHWC (no-letterbox) -> x%.2f map -> 1024x768"
           % (cfgd["input_width"], cfgd["input_height"], 1024.0 / cfgd["input_width"]))
