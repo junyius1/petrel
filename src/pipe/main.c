@@ -88,7 +88,65 @@ static void on_frame(void *user, const void *data, size_t len) {
 
 static void on_packet(const uint8_t *data, size_t len, void *user) {
     struct sink_ctx *sc = user;
+    /* P9.6a：recorder_feed 内部持 recorder 锁（与 UDS 线程 START/STOP_REC
+     * 并发安全）。本函数由主线程 hwpipe_feed 回调（hwpipe 锁**外**调用，
+     * 见 hwpipe.c on_packet 注释）——主线程此刻不持 hwpipe 锁，与 recorder
+     * 锁无嵌套，无死锁。 */
     recorder_feed(sc->rec, data, len);
+}
+
+/* ---------- P9.6a：UDS 服务线程（独立于主线程 feed/DQBUF） ----------
+ * 原单线程 poll 模型下 UDS handle 与 hwpipe_feed 同线程执行：双路（RGB+NIR）
+ * 同时以 15fps 拉 PRT_REQUEST_OVERLAY 时，handle 的 ~2ms memcpy 与 feed 的
+ * RGA/编码段互相饿死 —— Probe-3 实测 RGB 8.4fps / NIR 0.5fps（远低于 15）。
+ * 线程化后 UDS 拉帧不再排队等 feed，双路各可满 15fps。
+ *
+ * 并发契约（P9.6a 核心）：
+ *   - 本线程访问 hwpipe 共享状态（set_boxes / latest_nv12 / latest_overlay
+ *     / enc_hdr / stats）一律经 uds_server_handle 内部持 hwpipe_lock
+ *     （锁内仅 memcpy/计数读，**无阻塞 I/O**——enc_hdr 是栈 memcpy；
+ *     recorder 操作已移到 hwpipe 锁外，见 uds_server.c 头注）。
+ *   - 本线程访问 recorder 走 recorder 自身锁（start/stop/feed 内部加锁）。
+ *   - 本线程**不得**同时持有 hwpipe 锁与 recorder 锁（uds_server.c 已保证
+ *     start_rec 先锁内取 SPS/PPS、锁外再 recorder_start）。
+ *   - cap 结构体读（fd / t_v4l2_frame / t_rt_frame / 计数）对主线程写是
+ *     良性竞态：最坏一次时间戳撕裂导致 rtsp 配对降一档、stats 数值跳一格，
+ *     无崩溃路径（见 v4l2_capture.h 双时间戳注；t_* 是 16B 结构，非原子
+ *     读在 aarch64 上为逐 8B 对齐 load，不产生野指针/越界）。
+ * 退出：g_running=0 后本线程最多 200ms（poll 超时）退出；主线程收尾
+ * 先 join 本线程再 hwpipe_uninit（避免 uninit 与本线程的 hwpipe 读并发）。
+ */
+struct uds_thread_ctx {
+    uds_server_t  *uds;
+    v4l2_cap_t    *cap;
+    const char    *cam;
+    long           recon_ms;
+    const cconfig_t *cfg;
+    hwpipe_t      *pipe;
+    recorder_t    *rec;
+};
+
+static void *uds_thread_func(void *arg) {
+    struct uds_thread_ctx *uc = (struct uds_thread_ctx *)arg;
+    while (g_running) {
+        struct pollfd ufd;
+        ufd.fd = uds_server_fd(uc->uds);
+        ufd.events = POLLIN;
+        ufd.revents = 0;
+        int pr = poll(&ufd, 1, 200);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            log_line(uc->cam, "uds thread: poll %s", strerror(errno));
+            break;
+        }
+        if (pr > 0 && (ufd.revents & POLLIN)) {
+            if (uds_server_handle(uc->uds, uc->cap, uc->cam, uc->recon_ms,
+                                  uc->cfg, uc->pipe, uc->rec,
+                                  (int)g_pipeline_dead) < 0)
+                log_line(uc->cam, "uds thread: protocol error, client dropped");
+        }
+    }
+    return NULL;
 }
 
 /* ---------- P8 管线死亡看门狗（2026-12-07 长稳缺陷 2 修复） ----------
@@ -309,9 +367,21 @@ int main(int argc, char **argv) {
             log_line(cam, "deadwatch: pthread_create failed (degraded)");
     }
 
-    /* --- 主循环 --- */
-    /* 退避用时间戳实现：重连等待期间 poll(uds, 1s) 保持 UDS 响应，
-     * 使 stats 能区分 open/reconnecting（A02/A03 证据）。 */
+    /* P9.6a：UDS 服务线程（独立于主线程 feed/DQBUF，见 uds_thread_func 注释） */
+    pthread_t uds_thread;
+    int uds_thread_on = 0;
+    if (uds) {
+        struct uds_thread_ctx uctx = { uds, &cap, cam, recon_ms, cfg, pipe, &rec };
+        if (pthread_create(&uds_thread, NULL, uds_thread_func, &uctx) == 0)
+            uds_thread_on = 1;
+        else
+            log_line(cam, "uds thread: pthread_create failed (degraded, UDS 停摆)");
+    }
+
+    /* --- 主循环 ---
+     * P9.6a：UDS 由独立 uds_thread 服务（见 uds_thread_func 注释），主循环
+     * 不再 poll UDS fd。重连退避期间 UDS 仍由线程独立响应（stats 区分
+     * open/reconnecting 的 A02/A03 语义不变）。 */
     long recon_backoff_ms = 0;                    /* 0 = 立即尝试 */
     struct timespec t_next_attempt = {0, 0};
     while (g_running) {
@@ -338,29 +408,19 @@ int main(int argc, char **argv) {
                 }
                 if (bo < recon_ms * 8) recon_backoff_ms = bo * 2;   /* 指数退避封顶 8x */
             }
-            struct pollfd ufd = { 0, 0, 0 };
-            int nf = 0;
-            if (uds) { ufd.fd = uds_server_fd(uds); ufd.events = POLLIN; nf = 1; }
-            if (nf == 0) {
+            /* P9.6a：退避期只睡——UDS 由独立 uds_thread 响应，无需在此
+             * poll（原 poll(uds,1s) 是单线程模型下保 UDS 响应的措施）。 */
+            {
                 struct timespec ts = { 1, 0 };
                 nanosleep(&ts, NULL);
-                continue;
-            }
-            int pr = poll(&ufd, (nfds_t)nf, 1000);
-            if (pr > 0 && (ufd.revents & POLLIN)) {
-                if (uds_server_handle(uds, &cap, cam, recon_ms, cfg, pipe,
-                                      &rec, (int)g_pipeline_dead) < 0)
-                    log_line(cam, "uds: protocol error, client dropped");
             }
             continue;
         }
 
-        struct pollfd pfds[2];
-        int nf = 0;
-        pfds[nf].fd = cap.fd;  pfds[nf].events = POLLIN; nf++;
-        if (uds) { pfds[nf].fd = uds_server_fd(uds); pfds[nf].events = POLLIN; nf++; }
+        struct pollfd pfds[1];
+        pfds[0].fd = cap.fd;  pfds[0].events = POLLIN;
 
-        int pr = poll(pfds, (nfds_t)nf, 200);
+        int pr = poll(pfds, 1, 200);   /* P9.6a：UDS 由独立线程服务 */
         if (pr < 0) {
             if (errno == EINTR) continue;
             log_line(cam, "poll: %s", strerror(errno));
@@ -399,18 +459,21 @@ int main(int argc, char **argv) {
             cap.reconnects++;
             continue;
         }
-
-        /* UDS 请求 */
-        if (uds && (pfds[1].revents & POLLIN)) {
-            if (uds_server_handle(uds, &cap, cam, recon_ms, cfg, pipe,
-                                   &rec, (int)g_pipeline_dead) < 0) {
-                log_line(cam, "uds: protocol error, client dropped");
-            }
-        }
+        /* P9.6a：UDS 请求由独立 uds_thread 处理，主循环不再涉及 */
     }
 
-    /* --- 收尾：先停录像（ffmpeg 正常退出，frag moof 落盘 + rename），
-     * 再 _exit(0)（跳过 MPP/RGA 静态析构——R6 abort 规避） --- */
+    /* --- 收尾 ---
+     * P9.6a：顺序 = 先停 uds 线程（join，确保无并发 UDS 处理），再停录像，
+     * 再 _exit(0)（跳过 MPP/RGA 静态析构——R6 abort 规避）。uds 线程的
+     * poll 超时 200ms + recv 超时 5s（SO_RCVTIMEO），join 最坏 ~5.2s。 */
+    if (uds_thread_on)
+        pthread_join(uds_thread, NULL);
+    if (uds) {
+        uds_server_stop(uds);
+        uds = NULL;
+    }
+
+    /* 先停录像（ffmpeg 正常退出，frag moof 落盘 + rename） */
     if (rec.active) {
         char final[400] = {0};
         recorder_stop(&rec, final, sizeof final);

@@ -5,8 +5,20 @@
  * P1: PRT_STATS / PRT_PING（JSON 应答）
  * P3: PRT_SET_BOXES（JSON 请求 -> JSON 应答；写 hwpipe 框队列）
  *     PRT_REQUEST_FRAME（JSON 请求 -> 裸 NV12 二进制应答，非 JSON）
+ * V1.1: PRT_REQUEST_OVERLAY（绘框后 NV12 + 双时间戳；RTSP 源）
  *
- * 非阻塞集成到主循环（poll 确认 accept 可读后调用 handle，单客户端串行）。
+ * P9.6a（2026-12-11）线程化：本文件由 main.c 的 uds_thread 独立线程调用
+ * （原单线程 poll 模型下 UDS 与 feed 同线程，双路同时拉帧时 UDS 饿死
+ * ——Probe-3 实测 RGB 8.4fps / NIR 0.5fps）。线程化后与主线程并发：
+ *   - 访问 hwpipe 共享状态（set_boxes / latest_nv12 / latest_overlay_nv12
+ *     / enc_hdr / stats 计数）必须持 hwpipe_lock（锁内仅 memcpy/计数读，
+ *     无阻塞 I/O）；
+ *   - recorder 访问（start/stop/feed）走 recorder 自身锁；
+ *   - **不得同时持有两把锁**（锁序约定见 hwpipe.h：hwpipe 锁外才能碰
+ *     recorder——start_rec 先锁内取 SPS/PPS，锁外再 recorder_start）。
+ * v4l2_cap_t 的读（fd/timestamp/计数）对主线程写是良性竞态：最坏一次
+ * 时间戳撕裂导致 rtsp 配对降一档，无崩溃路径（见 v4l2_capture.h 注）。
+ * recv 带 5s SO_RCVTIMEO：慢死客户端不得挂住整个 UDS 服务线程。
  */
 #include "uds_server.h"
 
@@ -192,6 +204,9 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
         uint64_t feed_fail = 0, enc_age_ms = 0, draw_ok = 0, draw_fail = 0;
         uint64_t ts_ok = 0, ts_fail = 0;
         if (pipe) {
+            /* P9.6a：hwpipe 计数/阶段耗时读与主线程 feed 并发 -> 持锁
+             * 取一致快照（纯计数读，无阻塞 I/O）。 */
+            hwpipe_lock(pipe);
             hwpipe_stage_ms(pipe, &dec_ms, &rga_ms, &enc_ms);
             enc_frames = hwpipe_frames_encoded(pipe);
             nboxes = hwpipe_active_boxes(pipe);
@@ -208,6 +223,7 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
                 uint64_t last = hwpipe_last_encode_ms(pipe);
                 enc_age_ms = last ? (mnow > last ? mnow - last : 0) : 0;
             }
+            hwpipe_unlock(pipe);
         }
         snprintf(extra, sizeof extra,
             ",\"cam\":\"%s\",\"running\":%s,\"status\":\"%s\","
@@ -261,7 +277,10 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             reply_json(cfd, PRT_SET_BOXES, 0, "bad payload", NULL);
             break;
         }
+        /* P9.6a：boxes[] 写与主线程 feed 的画框读并发 -> 持锁。 */
+        hwpipe_lock(pipe);
         hwpipe_set_boxes(pipe, boxes, n, (uint64_t)ttl);
+        hwpipe_unlock(pipe);
         char extra[64];
         snprintf(extra, sizeof extra, ",\"boxes\":%d,\"ttl_ms\":%ld", n, ttl);
         reply_json(cfd, PRT_SET_BOXES, 1, NULL, extra);
@@ -297,10 +316,15 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             break;
         }
         static uint8_t nv12_buf[640 * 480 * 3 / 2];
+        /* P9.6a：down_bo 读与主线程 feed 的写并发 -> 持锁（~460KB memcpy，
+         * 锁内无阻塞 I/O）。 */
+        hwpipe_lock(pipe);
         if (hwpipe_latest_nv12(pipe, nv12_buf, sizeof nv12_buf) != 0) {
+            hwpipe_unlock(pipe);
             reply_json(cfd, PRT_REQUEST_FRAME, 0, "no frame yet", NULL);
             break;
         }
+        hwpipe_unlock(pipe);
         reply_raw(cfd, PRT_REQUEST_FRAME, nv12_buf, sizeof nv12_buf);
         break;
     }
@@ -323,11 +347,16 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             break;
         }
         static uint8_t ov_buf[16 + 640 * 480 * 3 / 2];
+        /* P9.6a：nv12_bo（绘框后）读与主线程 feed 的写并发 -> 持锁
+         * （~460KB memcpy，锁内无阻塞 I/O）。时间戳读取见 .c 头注：良性竞态。 */
+        hwpipe_lock(pipe);
         if (hwpipe_latest_overlay_nv12(pipe, ov_buf + 16,
                                        sizeof ov_buf - 16) != 0) {
+            hwpipe_unlock(pipe);
             reply_json(cfd, PRT_REQUEST_OVERLAY, 0, "no overlay frame yet", NULL);
             break;
         }
+        hwpipe_unlock(pipe);
         /* ns 直存（tv_sec*1e9 + tv_nsec，u64 可容纳 ~584 年） */
         uint64_t tv = (uint64_t)cap->t_v4l2_frame.tv_sec * 1000000000ULL +
                       (uint64_t)cap->t_v4l2_frame.tv_nsec;
@@ -349,7 +378,12 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             reply_json(cfd, PRT_START_REC, 0, "recorder unavailable", NULL);
             break;
         }
-        if (rec->active) {
+        /* P9.6a：active 状态读与主线程 feed/stop 并发 -> 持 recorder 锁取
+         * 快照（recorder_start 内部再持锁重查，双重保障）。 */
+        recorder_lock(rec);
+        int rec_active = rec->active;
+        recorder_unlock(rec);
+        if (rec_active) {
             reply_json(cfd, PRT_START_REC, 0, "already recording", NULL);
             break;
         }
@@ -369,16 +403,26 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
                 event[en] = 0;
             }
         }
-        /* SPS/PPS：MPP 首帧已发过；若 start_rec 晚于首帧，raw 开头必须补写 */
+        /* SPS/PPS：MPP 首帧已发过；若 start_rec 晚于首帧，raw 开头必须补写。
+         * P9.6a：enc_hdr 与主线程 feed 并发 -> 先持 hwpipe 锁取 SPS/PPS，
+         * **锁外**再调 recorder_start（持 recorder 锁）——严禁同时持两锁
+         * （锁序约定见 .c 头注 / hwpipe.h）。 */
         uint8_t sps[256];
-        size_t sps_sz = pipe ? hwpipe_enc_hdr(pipe, sps, sizeof sps) : 0;
+        size_t sps_sz = 0;
+        if (pipe) {
+            hwpipe_lock(pipe);
+            sps_sz = hwpipe_enc_hdr(pipe, sps, sizeof sps);
+            hwpipe_unlock(pipe);
+        }
         long enc_fps = cfg ? cconfig_geti(cfg, "pipeline.encode.fps", 30) : 30;
         if (recorder_start(rec, rec_root, cam, event, (int)enc_fps, sps, sps_sz) != 0) {
             reply_json(cfd, PRT_START_REC, 0, "recorder_start failed", NULL);
             break;
         }
         char extra[400];
+        recorder_lock(rec);
         snprintf(extra, sizeof extra, ",\"file\":\"%s\"", rec->mp4_path);
+        recorder_unlock(rec);
         reply_json(cfd, PRT_START_REC, 1, NULL, extra);
         break;
     }
@@ -387,7 +431,11 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             reply_json(cfd, PRT_STOP_REC, 0, "recorder unavailable", NULL);
             break;
         }
-        if (!rec->active) {
+        /* P9.6a：active 状态读持 recorder 锁取快照（stop 内部再重查）。 */
+        recorder_lock(rec);
+        int rec_active2 = rec->active;
+        recorder_unlock(rec);
+        if (!rec_active2) {
             reply_json(cfd, PRT_STOP_REC, 0, "not recording", NULL);
             break;
         }
@@ -398,12 +446,16 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             break;
         }
         char extra[560];
-        /* sret==1 = 零字节空录像（编码链路失效期间），已删除，标注 empty */
+        /* sret==1 = 零字节空录像（编码链路失效期间），已删除，标注 empty。
+         * P9.6a：bytes_raw/start_unix 与主线程 feed 并发 -> 持锁读
+         * （stop 返回后已解锁，start_unix 未被清零）。 */
+        recorder_lock(rec);
         snprintf(extra, sizeof extra,
                  ",\"file\":\"%s\",\"bytes\":%llu,\"duration_ms\":%lld,\"empty\":%s",
                  final, (unsigned long long)rec->bytes_raw,
                  (long long)((time(NULL) - rec->start_unix) * 1000),
                  sret == 1 ? "true" : "false");
+        recorder_unlock(rec);
         reply_json(cfd, PRT_STOP_REC, 1, NULL, extra);
         break;
     }
@@ -427,6 +479,14 @@ uds_server_t *uds_server_start(const char *sockpath) {
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) { free(s); return NULL; }
+    /* P9.6a：客户端 recv 超时（listen fd 的 sockopt 被 accept 继承）。
+     * uds_thread 是独立线程，一个慢死客户端不得挂住服务线程（挂住 =
+     * 本路所有 UDS 业务停摆：stats/ping/rec 全死）。5s 对生产客户端
+     * （本机 loopback，RTT <1ms）绰绰有余。 */
+    struct timeval rcvto = { 5, 0 };
+    struct timeval sndto = { 5, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvto, sizeof rcvto);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndto, sizeof sndto);
     unlink(sockpath);
     struct sockaddr_un addr; memset(&addr, 0, sizeof addr);
     addr.sun_family = AF_UNIX;

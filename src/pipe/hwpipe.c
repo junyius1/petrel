@@ -120,6 +120,13 @@ struct hwpipe {
     uint32_t *ts_buf;
     int ts_ready;
     uint64_t ts_draw_ok, ts_draw_fail;
+
+    /* P9.6a：主线程 feed 段 / UDS 服务线程共享互斥锁。
+     * lock_inited = 1 仅当 pthread_mutex_init 成功（init 失败路径 goto fail
+     * 时 uninit 不得 destroy 未初始化锁——虽然 calloc 全零在 glibc 上恰好
+     * 等同初始态，仍按 POSIX 字面语义加守卫，避免 UB 争议）。 */
+    pthread_mutex_t lock;
+    int lock_inited;
 };
 
 /* ---------- 解码 ---------- */
@@ -389,8 +396,13 @@ static int enc_get_hdr(hwpipe_t *p) {
     return 0;
 }
 
-/* 一次 put_frame + 恰好一次 get_packet（§14 成熟模式；勿 while(!eos) 循环）。 */
-static int enc_one(hwpipe_t *p) {
+/* 一次 put_frame + 恰好一次 get_packet（§14 成熟模式；勿 while(!eos) 循环）。
+ * P9.6a：编码包**直接 memcpy 到调用方 buffer**（pkt/pkt_n 出参），不再走
+ * p->cb——原 cb 是 recorder_feed（write 到 ffmpeg pipe，EAGAIN 时 usleep
+ * 重试）；UDS 线程化后 feed 的 RGA/csc/编码段全程持 hwpipe 锁（与 UDS
+ * 拉帧互斥），锁内跑 recorder feed 会让 UDS 拉帧被 ffmpeg 拖住。改为
+ * 锁内取包、锁外 feed（on_packet，持 recorder 自身锁）。 */
+static int enc_one(hwpipe_t *p, uint8_t *pkt, size_t pkt_sz, int *pkt_n) {
     if (!p->enc_hdr_done) {
         if (enc_get_hdr(p) != 0) return -1;
         p->enc_hdr_done = 1;
@@ -413,7 +425,16 @@ static int enc_one(hwpipe_t *p) {
     if (packet) {
         void *ptr = mpp_packet_get_pos(packet);
         size_t l = mpp_packet_get_length(packet);
-        if (ptr && l && p->cb) p->cb(ptr, l, p->user);
+        if (ptr && l) {
+            if (pkt && pkt_n && l <= pkt_sz) {
+                memcpy(pkt, ptr, l);
+                *pkt_n = (int)l;
+            } else {
+                /* buffer 过小：记告警丢包（2MB 上限，正常远小于） */
+                fprintf(stderr, "[hwpipe] pkt too large (%zu > %zu), dropped\n",
+                        l, pkt ? pkt_sz : 0);
+            }
+        }
         mpp_packet_deinit(&packet);
     }
     /* pb 是固定轮转 buffer，不归池（MPP 1.4.0 池归还后不复用，见 struct 注释） */
@@ -563,6 +584,14 @@ hwpipe_t *hwpipe_init(int w, int h, uint32_t box_color, int bitrate_kbps,
     p->slot = malloc(p->slot_sz);
     if (!p->slot) goto fail;
 
+    /* P9.6a：feed 产出段 / UDS 服务线程共享锁。必须在 return 前初始化
+     * （曾误放 return 之后成死代码，mutex 未初始化 -> uninit destroy
+     * 未初始化锁行为未定义）。lock_inited 仅在 init 成功后置位。 */
+    if (pthread_mutex_init(&p->lock, NULL) == 0)
+        p->lock_inited = 1;
+    else
+        goto fail;
+
     return p;
 
 fail:
@@ -596,11 +625,24 @@ void hwpipe_uninit(hwpipe_t *p) {
     if (p->ts_bo.ptr) c_RkRgaUnmap(&p->ts_bo);
     if (p->ts_fd >= 0) c_RkRgaFree(&p->ts_bo);
     c_RkRgaDeInit();
+    if (p->lock_inited)
+        pthread_mutex_destroy(&p->lock);
     free(p->slot);
     free(p);
 }
 
 /* ---------- 主入口 ---------- */
+
+/* P9.6a：编码包传递槽（feed 锁内 enc_one 拷出，锁外喂 recorder）。
+ * 静态复用避免每帧 2MB 栈分配；hwpipe_feed 仅主线程调用，无竞争。
+ * 2MB >> 640x480 单 I 帧 H.264 包上限（实测 <30KB）。 */
+static uint8_t g_enc_pkt[2 * 1024 * 1024];
+
+/* P9.6a：锁外 recorder feed 入口。on_packet（main.c）持 recorder 自身
+ * 锁；与 UDS 服务线程的 START/STOP_REC 并发安全（见 recorder.c 锁）。 */
+static void on_packet(hwpipe_t *p, const uint8_t *data, size_t len) {
+    if (p->cb) p->cb(data, len, p->user);
+}
 
 int hwpipe_feed(hwpipe_t *p, const uint8_t *mjpg, size_t mjpg_sz) {
     if (!p || !mjpg || mjpg_sz == 0) return -1;
@@ -608,8 +650,14 @@ int hwpipe_feed(hwpipe_t *p, const uint8_t *mjpg, size_t mjpg_sz) {
 
     /* 1) 上一帧已解码 -> 降采样(未画框) + 转换 + 画框 + 编码（先产出，再消费本帧） */
     int produced = 0;
+    size_t pkt_sz = 0;
     if (p->held_valid) {
         int src_fd = mpp_buffer_get_fd(p->dec_out_buf[p->held_out_idx]);
+        /* P9.6a：产出段（RGA csc/降采样/时间戳/画框/编码取包）全程持锁——
+         * nv12_bo、down_bo、boxes[] 均被 UDS 服务线程并发访问。
+         * recorder feed 移到锁**外**（原 cb 在锁内，ffmpeg 慢的 usleep
+         * 重试会阻塞 UDS 拉帧）。 */
+        pthread_mutex_lock(&p->lock);
         if (rga_csc_nv16_to_nv12(p, src_fd) == 0) {
             /* request_frame 数据源：此刻 NV12 尚未画框。降采样缓存到 down_bo
              * （640x480 纯缩放 ~0.3ms，不占 RGA 关键路径）。 */
@@ -648,11 +696,20 @@ int hwpipe_feed(hwpipe_t *p, const uint8_t *mjpg, size_t mjpg_sz) {
             }
             __clear_cache(p->nv12_bo.ptr, (char *)p->nv12_bo.ptr + p->nv12_bo.size);
             double t2 = now_ms();
-            if (enc_one(p) == 0) produced = 1;
+            int pkt_n = 0;
+            if (enc_one(p, g_enc_pkt, sizeof g_enc_pkt, &pkt_n) == 0) {
+                produced = 1;
+                pkt_sz = (size_t)pkt_n;
+            }
             p->sum_rga_ms += t2 - t1;
             p->sum_enc_ms += now_ms() - t2;
             p->sum_dec_ms += p->held_dec_ms;
         }
+        pthread_mutex_unlock(&p->lock);
+        /* P9.6a：编码包在 hwpipe 锁**外**喂 recorder（on_packet 持
+         * recorder 自身锁）。 */
+        if (produced && pkt_sz > 0)
+            on_packet(p, g_enc_pkt, pkt_sz);
         p->held_valid = 0;          /* 本帧已消费（RGA 同步读完，held 槽可覆写） */
     }
 
@@ -706,6 +763,13 @@ size_t hwpipe_enc_hdr(const hwpipe_t *p, uint8_t *dst, size_t dst_sz) {
     if (dst_sz < p->enc_hdr_sz) return 0;
     memcpy(dst, p->enc_hdr, p->enc_hdr_sz);
     return p->enc_hdr_sz;
+}
+
+void hwpipe_lock(hwpipe_t *p) {
+    if (p && p->lock_inited) pthread_mutex_lock(&p->lock);
+}
+void hwpipe_unlock(hwpipe_t *p) {
+    if (p && p->lock_inited) pthread_mutex_unlock(&p->lock);
 }
 
 int hwpipe_latest_nv12(const hwpipe_t *p, uint8_t *dst, size_t dst_sz) {

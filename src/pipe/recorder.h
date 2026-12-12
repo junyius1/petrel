@@ -25,6 +25,7 @@
 #ifndef PETREL_RECORDER_H
 #define PETREL_RECORDER_H
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
@@ -39,9 +40,19 @@ typedef struct {
     uint64_t bytes_raw;        /* 写入 pipe 的总字节（含 SPS/PPS） */
     time_t   start_unix;
     int      fps;
+    /* P9.6a（2026-12-11）：保护 active/pipe_w/ffmpeg_pid/mp4_path。
+     * 并发方：主线程（feed 回调 recorder_feed、SIGTERM 收尾 recorder_stop）
+     * 与 UDS 服务线程（START/STOP_REC）。stop 内含最多 5s waitpid——
+     * 持锁时长毫秒级（EAGAIN 写）到秒级（stop），见 .c 注释。 */
+    pthread_mutex_t lock;
 } recorder_t;
 
 void recorder_reset(recorder_t *r);
+
+/* P9.6a：外部读状态（mp4_path/active 等）须持锁；UDS STOP_REC 应答读
+ * bytes_raw/start_unix 与主线程 feed 并发，需此锁保一致性。 */
+void recorder_lock(recorder_t *r);
+void recorder_unlock(recorder_t *r);
 
 /* 扫描清理上次未正常收尾的录像（detail 输出记录）。 */
 int  recorder_cleanup_incomplete(const char *root, const char *cam,

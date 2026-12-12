@@ -2,8 +2,12 @@
  * hwpipe — 全硬件视频管线（P3）：MPP MJPEG 解码 -> RGA NV16->NV12 ->
  * RGA 绿框 -> MPP H.264 硬编（E1 零拷贝 import RGA fd）。
  *
- * 单线程、无内部锁：所有调用来自 petrel-pipe 主循环（poll 驱动）。
  * 每帧一次 feed()：解码一帧 MJPG；若解码器就绪，转换+画框+编码一帧。
+ *
+ * 线程模型（P9.6a，2026-12-11）：feed 由主线程调用；UDS 服务线程（main.c
+ * uds_thread）经 hwpipe_lock/hwpipe_unlock + 下列"需持锁"函数访问。
+ * 锁序约定：任何调用**不得同时持有** hwpipe 锁与 recorder 锁（feed 先锁内
+ * 取包、锁外才 recorder_feed；UDS 先锁内取 enc_hdr、锁外才 recorder_start）。
  *
  * 已实证基础（hwpipe_live_probe.c / hwpipe_probe.c，HARDWARE_COMPATIBILITY.md §14）：
  *   - MPP MJPEG 解码输出 NV16 (MPP_FMT_YUV422SP)，DRM buffer
@@ -20,6 +24,7 @@
 
 #include <stdint.h>
 #include <sys/types.h>
+#include <pthread.h>
 
 #define HWPIPE_MAX_BOXES 16
 
@@ -29,6 +34,14 @@ typedef struct {
 } hwpipe_box_t;
 
 typedef struct hwpipe hwpipe_t;
+
+/* P9.6a（2026-12-11）：主线程（feed/DQBUF）与 UDS 服务线程共享一把互斥锁，
+ * 保护 feed 的 RGA csc/画框/编码段与 down_bo/nv12_bo 的读取（request_frame
+ * / request_overlay memcpy）。锁内严禁阻塞 I/O（见 main.c uds_thread 注释）。
+ * 声明必须位于 hwpipe_t typedef 之后（参数列表内引用 struct tag 会新建
+ * 局部类型，见 C11 §6.7.2.3）。 */
+void hwpipe_lock(hwpipe_t *p);
+void hwpipe_unlock(hwpipe_t *p);
 
 /* 初始化（解码器/编码器/RGA NV12 缓冲/绿框自检）。失败 NULL 并打印原因。
  * box_color: RGBA word，逐字节直通到 NV12 的 (B,G,R)（绿 = 0xFF2C9615）。
@@ -41,7 +54,8 @@ void      hwpipe_uninit(hwpipe_t *p);
  * 返回 1 = 本帧完成解码+转换+画框+编码出包；0 = 解码中/排队；-1 = 硬错误。 */
 int  hwpipe_feed(hwpipe_t *p, const uint8_t *mjpg, size_t mjpg_sz);
 
-/* 设置全部检测框（整体替换）。ttl_ms 内保持，过期清除。 */
+/* 设置全部检测框（整体替换）。ttl_ms 内保持，过期清除。
+ * 调用者必须持有 hwpipe_lock（UDS 线程）或处于主线程 feed 上下文。 */
 void hwpipe_set_boxes(hwpipe_t *p, const hwpipe_box_t *boxes, int n, uint64_t ttl_ms);
 /* 当前未过期框数（stats 用）。 */
 int  hwpipe_n_boxes(const hwpipe_t *p);
@@ -51,15 +65,19 @@ int  hwpipe_active_boxes(const hwpipe_t *p);   /* TTL 内、实际会绘制的�
 typedef void (*hwpipe_packet_cb)(const uint8_t *data, size_t len, void *user);
 void hwpipe_set_packet_cb(hwpipe_t *p, hwpipe_packet_cb cb, void *user);
 
-/* 取最近一帧的 NV12 数据（request_frame 用）：dst 至少 w*h*3/2 字节。
- * 返回 0 成功，-1 尚无解码帧。NV12：Y w*h + UV (w/2)*(h/2) 交错。 */
 /* 编码器 SPS/PPS 头（enc_get_hdr 时缓存；recorder start 补写 raw 开头用）。
- * 返回字节数；尚未产出时 0。 */
+ * 返回字节数；尚未产出时 0。
+ * 调用者必须持有 hwpipe_lock（UDS 线程）或处于主线程 feed 上下文。 */
 size_t hwpipe_enc_hdr(const hwpipe_t *p, uint8_t *dst, size_t dst_sz);
-int  hwpipe_latest_nv12(const hwpipe_t *p, uint8_t *dst, size_t dst_sz);
 /* 最近一帧**绘框后**的 640x480 NV12（request_overlay 用；见 .c 注释）。
- * 返回 0 成功；-1 不支持的采集分辨率 / 尚无编码帧。 */
+ * 返回 0 成功；-1 不支持的采集分辨率 / 尚无编码帧。
+ * 调用者必须持有 hwpipe_lock（UDS 线程）或处于主线程 feed 上下文。 */
 int  hwpipe_latest_overlay_nv12(const hwpipe_t *p, uint8_t *dst, size_t dst_sz);
+
+/* 最近一帧**未画框** 640x480 NV12（request_frame 用；见 .c 注释）。
+ * 调用者必须持有 hwpipe_lock（UDS 线程）或处于主线程 feed 上下文。
+ * 返回 0 成功，-1 尚无解码帧。NV12：Y w*h + UV (w/2)*(h/2) 交错。 */
+int  hwpipe_latest_nv12(const hwpipe_t *p, uint8_t *dst, size_t dst_sz);
 
 /* 最近一帧的 NV12 宽度（request_frame 降采样源尺寸，= 采集分辨率）。 */
 int  hwpipe_width(const hwpipe_t *p);

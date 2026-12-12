@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,7 +18,15 @@
 void recorder_reset(recorder_t *r) {
     memset(r, 0, sizeof *r);
     r->pipe_w = -1;
+    if (pthread_mutex_init(&r->lock, NULL) != 0) {
+        /* 锁初始化失败 = 无法安全并发；记 broken 让 feed/stop 直接失败，
+         * 单线程语义仍可用（start 会因 broken 检查被拒——见 start 实现）。 */
+        r->broken = 1;
+    }
 }
+
+void recorder_lock(recorder_t *r)   { if (r) pthread_mutex_lock(&r->lock); }
+void recorder_unlock(recorder_t *r) { if (r) pthread_mutex_unlock(&r->lock); }
 
 /* 清理 <root>/<cam>/<day>/ 下含 ".incomplete" 的残留录像（+ <name>.incomplete.pid）。
  * 若 pid 文件指向活进程 → SIGTERM。detail 记录动作。 */
@@ -76,7 +85,11 @@ static int recorder_feed_all(recorder_t *r, const uint8_t *data, size_t len);
 int recorder_start(recorder_t *r, const char *root, const char *cam,
                    const char *event_id, int fps,
                    const uint8_t *hdr, size_t hdr_sz) {
-    if (r->active) return -1;
+    pthread_mutex_lock(&r->lock);
+    if (r->active || r->broken) {
+        pthread_mutex_unlock(&r->lock);
+        return -1;
+    }
     if (!event_id || !*event_id) event_id = "rec";
     if (fps <= 0) fps = 30;
 
@@ -89,6 +102,7 @@ int recorder_start(recorder_t *r, const char *root, const char *cam,
     snprintf(dir, sizeof dir, "%s/%s/%s", root, cam, day);
     if (mkdir(root, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "%s: mkdir %s: %s\n", APP, root, strerror(errno));
+        pthread_mutex_unlock(&r->lock);
         return -1;
     }
     /* 中间目录 <root>/<cam> 必须先建 */
@@ -96,10 +110,12 @@ int recorder_start(recorder_t *r, const char *root, const char *cam,
     snprintf(camdir, sizeof camdir, "%s/%s", root, cam);
     if (mkdir(camdir, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "%s: mkdir %s: %s\n", APP, camdir, strerror(errno));
+        pthread_mutex_unlock(&r->lock);
         return -1;
     }
     if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "%s: mkdir %s: %s\n", APP, dir, strerror(errno));
+        pthread_mutex_unlock(&r->lock);
         return -1;
     }
     snprintf(r->mp4_path, sizeof r->mp4_path, "%s/%s_%s_%ld.mp4.incomplete",
@@ -113,11 +129,13 @@ int recorder_start(recorder_t *r, const char *root, const char *cam,
     int pfd[2];
     if (pipe(pfd) != 0) {
         fprintf(stderr, "%s: pipe: %s\n", APP, strerror(errno));
+        pthread_mutex_unlock(&r->lock);
         return -1;
     }
     if (fcntl(pfd[0], F_SETFL, O_NONBLOCK) != 0) {
         fprintf(stderr, "%s: fcntl O_NONBLOCK: %s\n", APP, strerror(errno));
         close(pfd[0]); close(pfd[1]);
+        pthread_mutex_unlock(&r->lock);
         return -1;
     }
 
@@ -125,6 +143,7 @@ int recorder_start(recorder_t *r, const char *root, const char *cam,
     if (pid < 0) {
         fprintf(stderr, "%s: fork: %s\n", APP, strerror(errno));
         close(pfd[0]); close(pfd[1]);
+        pthread_mutex_unlock(&r->lock);
         return -1;
     }
     if (pid == 0) {
@@ -164,6 +183,7 @@ int recorder_start(recorder_t *r, const char *root, const char *cam,
             r->ffmpeg_pid = 0;
             unlink(r->mp4_path);
             r->active = 0;
+            pthread_mutex_unlock(&r->lock);
             return -1;
         }
     }
@@ -173,10 +193,16 @@ int recorder_start(recorder_t *r, const char *root, const char *cam,
     snprintf(pidf, sizeof pidf, "%s.pid", r->mp4_path);
     FILE *fp = fopen(pidf, "w");
     if (fp) { fprintf(fp, "%ld\n", (long)pid); fclose(fp); }
-    /* r->active 已在 SPS/PPS 写入前置位 */
+    /* r->active 已在 SPS/PPS 写入前置位；成功也解锁（统一"返回即解锁"语义，
+     * UDS 线程随后自行 recorder_lock 读 mp4_path 组装应答）。 */
+    pthread_mutex_unlock(&r->lock);
     return 0;
 }
 
+/* 完整写入 pipe 写端（EAGAIN 轮询重试；EPIPE/其它错误 = ffmpeg 已死）。
+ * P9.6a：**调用者必须已持有 r->lock**。EAGAIN 的 usleep(1000) 在锁内执行
+ * （毫秒级，可接受——64KB pipe 缓冲 + 2Mbps/30fps 流量，ffmpeg 慢的概率
+ * 极低；UDS 拉帧等待上限由 SO_RCVTIMEO 兜底）。 */
 static int recorder_feed_all(recorder_t *r, const uint8_t *data, size_t len) {
     if (!r->active || r->pipe_w < 0 || !data || !len) return -1;
     size_t off = 0;
@@ -198,14 +224,29 @@ static int recorder_feed_all(recorder_t *r, const uint8_t *data, size_t len) {
 }
 
 void recorder_feed(recorder_t *r, const uint8_t *data, size_t len) {
-    if (!r->active || r->broken) return;
+    if (!r || !data || !len) return;
+    pthread_mutex_lock(&r->lock);
+    if (!r->active || r->broken) {
+        pthread_mutex_unlock(&r->lock);
+        return;
+    }
     if (recorder_feed_all(r, data, len) != 0)
         r->broken = 1;
+    pthread_mutex_unlock(&r->lock);
 }
 
 int recorder_stop(recorder_t *r, char *final, size_t final_sz) {
-    if (!r->active) return -1;
-    /* 关写端 -> ffmpeg 收 EOF，写尾部 moof 后自行退出（正常收尾路径） */
+    pthread_mutex_lock(&r->lock);
+    if (!r->active) {
+        pthread_mutex_unlock(&r->lock);
+        return -1;
+    }
+    /* 关写端 -> ffmpeg 收 EOF，写尾部 moof 后自行退出（正常收尾路径）。
+     * P9.6a：全程持锁——stop 含最多 5s waitpid（持锁秒级，仅 SIGTERM 收尾
+     * / UDS STOP_REC 触发，非热路径）。主线程 feed 的 on_packet 在此窗口
+     * 阻塞在 recorder 锁上 = 等价于旧单线程模型里的"主循环里 stop"，
+     * 无死锁（feed 此时不持 hwpipe 锁——hwpipe 锁与 recorder 锁锁序
+     * 约定见 hwpipe.h）。 */
     if (r->pipe_w >= 0) { close(r->pipe_w); r->pipe_w = -1; }
     if (r->ffmpeg_pid > 0) {
         int st;
@@ -246,8 +287,10 @@ int recorder_stop(recorder_t *r, char *final, size_t final_sz) {
         fprintf(stderr, "%s: EMPTY recording removed: %s\n", APP, finalp);
         unlink(finalp);
         r->active = 0;
+        pthread_mutex_unlock(&r->lock);
         return 1;
     }
     r->active = 0;
+    pthread_mutex_unlock(&r->lock);
     return 0;
 }
