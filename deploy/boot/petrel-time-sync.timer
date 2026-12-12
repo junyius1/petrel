@@ -1,0 +1,23 @@
+[Unit]
+Description=Petrel NVR — time-sync timer (hourly cadence; script self-gates to 24h after success)
+Documentation=file:/opt/petrel/ARCHITECTURE.md
+# 注意：timer 上**不能**写 After=network-online.target——实测 systemd 237 下
+# 会让 NextElapse 算成 infinity（elapse 失效、job 失败）。网络排序放在
+# petrel-time-sync.service 上（timer 触发时 systemd 自动按 service 的
+# After/Wants 等网络就绪）。
+
+[Timer]
+# 触发节奏（固定周期，不依赖 service 的 active 状态——oneshot+RemainAfterExit
+# 会让 OnUnitActiveSec 永远排在 "exited-active" 之后、下次 elapse=infinity）：
+#   OnBootSec=30s   boot 后 30s 第一次校时
+#   OnCalendar=*:00 之后每整点一次
+# service 脚本内部 24h 门控（state/time_sync_epoch 记上次成功 epoch）：
+#   成功 <24h 且时钟可信 -> skip（实际校时频率 = 成功后每 24h 一次）
+#   失败 -> 无 state/过期 -> 下个整点重试（= 失败后 <=1h 重试）
+OnBootSec=30s
+OnCalendar=*:00
+AccuracySec=30s
+Unit=petrel-time-sync.service
+
+[Install]
+WantedBy=timers.target

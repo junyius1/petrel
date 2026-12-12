@@ -1,16 +1,13 @@
 [Unit]
-Description=Petrel NVR — boot time sync (RTC 无电池，系统时钟 boot 后不可信)
+Description=Petrel NVR — boot time sync + 24h gate (RTC 有电池，正常 boot 时钟可信)
 Documentation=file:/opt/petrel/ARCHITECTURE.md
 After=network-online.target
 Wants=network-online.target
-# 时钟错乱只影响录像文件名的时间戳与日志日期，不影响主路径；
-# 50s 硬超时防 boot 卡死（NTP 不可达时秒级放弃）。
-TimeoutStartSec=50
 
 [Service]
 Type=oneshot
-RemainAfterExit=yes
+# 不带 RemainAfterExit：跑完即 inactive，便于 timer 用 OnCalendar 周期性重排。
+# 时钟错乱只影响录像文件名时间戳与日志日期，不影响主路径；
+# 50s 硬超时防 boot 卡死（NTP 全不可达时秒级放弃，等下个 1h timer 重试）。
+TimeoutStartSec=50
 ExecStart=/opt/petrel/boot/petrel-time-sync.sh
-
-[Install]
-WantedBy=multi-user.target
