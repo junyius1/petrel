@@ -1545,6 +1545,7 @@ int main(int argc, char **argv) {
          * 永不同时读写同一 buffer。锁窗口 = blit ~1.3ms，15fps 拉帧
          * （66ms/次）无饥饿。 */
         struct src *r = &g_src[0], *n = &g_src[1];
+        static int rgb_was_lost = 0, nir_was_lost = 0;   /* 跳变日志 */
         int rgb_lost = 0, nir_lost = 0;
         uint64_t sq_r = 0, sq_n = 0;
         uint64_t ts_r_ns = 0, ts_n_ns = 0;   /* 真实采集时刻（sync_diff 用） */
@@ -1567,9 +1568,6 @@ int main(int argc, char **argv) {
                     ts_r_ns = r->ts_rt_ns;
                 } else {
                     rgb_lost = 1;
-                    if (age <= (uint64_t)g_cfg.stall_ms * 1000 + 1000)
-                        log_line("rgb SIGNAL LOST (stale %llus)",
-                                 (long long)(age / 1000000));
                 }
             } else {
                 rgb_lost = 1;
@@ -1584,14 +1582,23 @@ int main(int argc, char **argv) {
                     ts_n_ns = n->ts_rt_ns;
                 } else {
                     nir_lost = 1;
-                    if (age <= (uint64_t)g_cfg.stall_ms * 1000 + 1000)
-                        log_line("nir SIGNAL LOST (stale %llus)",
-                                 (long long)(age / 1000000));
                 }
             } else {
                 nir_lost = 1;
             }
             pthread_mutex_unlock(&n->lock);
+            /* 源状态跳变日志（健康<->丢失各一次；持续期间不刷屏，
+             * 持续时长由 cycle60s 的 src_*_seq 冻结体现） */
+            if (rgb_lost && !rgb_was_lost)
+                log_line("rgb SIGNAL LOST -> top half degraded (black + overlay)");
+            if (!rgb_lost && rgb_was_lost)
+                log_line("rgb RECOVERED -> top half restored");
+            if (nir_lost && !nir_was_lost)
+                log_line("nir SIGNAL LOST -> bottom half degraded (black + overlay)");
+            if (!nir_lost && nir_was_lost)
+                log_line("nir RECOVERED -> bottom half restored");
+            rgb_was_lost = rgb_lost;
+            nir_was_lost = nir_lost;
             if (rgb_lost) half_black(slot, 0);
             if (nir_lost) half_black(slot, 1);
             if (rc != 0) {
