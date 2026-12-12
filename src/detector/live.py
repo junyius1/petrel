@@ -452,13 +452,21 @@ def _npu_hang_maybe_reboot(cam, reason, state_path, threshold, window_sec,
         % (len(times), int(window_sec)))
     try:
         if notifier is not None:
+            # 标题必须 ASCII：ntfy 的 Title 是 HTTP 头（latin-1），中文标题会
+            # 让 urllib putheader 抛 UnicodeEncodeError，历史上直接崩掉 worker
+            # 线程、丢掉这条最关键的告警。正文走 UTF-8 body，可保留中文。
             notifier.send(
-                "Petrel: NPU 挂死，自动重启设备 [%s]" % cam,
+                "Petrel: NPU hung, auto-reboot [%s]" % cam,
                 "NPU 连续 %d 次 hang（%ds 内）无法自愈，执行 sudo reboot；"
                 "重启后全部组件自动拉起。"
                 % (len(times), int(window_sec)),
                 priority="high", tags="rotating_light",
                 dedup_key="npureboot_%s" % cam, dedup_window=120.0)
+            # send 是异步入队；紧接着 reboot 会杀掉本进程，daemon worker 里
+            # 最后这条（=最关键告警）可能来不及发出。flush 阻塞到真正 POST
+            # 完成（最多 10s），确保重启前告警已送达。本路径本就要退出，
+            # 这里阻塞无副作用。
+            notifier.flush(timeout=10.0)
     except Exception as e:
         log("npu reboot ntfy failed (ignored): %r" % (e,))
     try:

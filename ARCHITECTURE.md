@@ -126,6 +126,13 @@ smbclient 封装见 `src/ctrl/smb_sync.py`（每次操作独立子进程，会�
   `nas_recovered`/`low_storage`/`sync_backlog`（ctrl 发）。
 - 指向设备自建 ntfy（`petrel-ntfy.service`，无认证）；ntfy 宕机只记日志
   （P6 修复：同步版会阻塞检测主循环 10–27s）。
+- **头/体编码契约**（2026-12-12 修复：NPU 挂死时 AUTO REBOOT 告警静默丢失）：
+  Title/Priority/Tags 是 HTTP 头，一律过 `_hdr()` 收敛为 latin-1 安全
+  （非 latin-1 字符降级 `?`；中文标题历史触发 `UnicodeEncodeError`
+  杀死 worker 线程、告警丢失）；正文 body 保持 UTF-8。worker 循环与
+  `_do_post` 均有兜底 except（单条失败只计数，线程不死）；`flush()` 等
+  in-flight 归零（不只查队列空），AUTO REBOOT 路径在 `sudo reboot` 前
+  flush，确保关机告警真正送达。回归：`tests/test_ntfy_nonascii.py`。
 
 ## 6. 配置与凭据分层（PRD §14.13）
 

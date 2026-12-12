@@ -24,6 +24,19 @@ DEFAULT_TIMEOUT = 5.0
 MAX_QUEUE = 32
 
 
+def _hdr(value):
+    """把 HTTP 头值收敛为 latin-1 安全字符串。
+
+    urllib/http.client 的头一律按 latin-1 编码；若 Title/Tags 里带中文、emoji
+    等非 latin-1 字符，putheader 会抛 UnicodeEncodeError，崩掉 ntfy worker 线程
+    并丢失整条告警（P8.7 实测：NPU AUTO REBOOT 中文标题触发，设备该报警时反而
+    静默无告警）。策略：latin-1 范围（0x00-0xFF）原样保留，其余替换为 '?'。
+    告警正文 body 仍走 UTF-8（见 _do_post），信息不丢，只有头退化为 ASCII。"""
+    if not isinstance(value, str):
+        value = str(value)
+    return value.encode("latin-1", "replace").decode("latin-1")
+
+
 class _Job(object):
     __slots__ = ("title", "message", "priority", "tags", "ts")
 
@@ -53,6 +66,7 @@ class NtfyNotifier(object):
         self.dedup_skip_count = 0
         self.dropped_count = 0      # 队列满丢弃
         self._queue = queue.Queue(maxsize=MAX_QUEUE)
+        self._inflight = 0          # worker 已取出、尚在发送中的 job 数
         self._worker = None
         self._wlock = threading.Lock()
 
@@ -63,12 +77,15 @@ class NtfyNotifier(object):
             self.url + "/" + self.topic, data=data, method="POST")
         req.add_header("Content-Type", "text/plain; charset=utf-8")
         req.add_header("User-Agent", "petrel/1.0")
+        # 头一律过 _hdr() 收敛为 latin-1 安全；body 保持 UTF-8（ntfy 文档
+        # charset=utf-8）。标题/标签里的中文会被降级为 '?'——可接受的代价，
+        # 换来"任何内容都不崩、告警必达"（正文 UTF-8 仍带完整中文信息）。
         if title:
-            req.add_header("Title", title)
+            req.add_header("Title", _hdr(title))
         if priority:
-            req.add_header("Priority", priority)
+            req.add_header("Priority", _hdr(priority))
         if tags:
-            req.add_header("Tags", tags if isinstance(tags, str) else ",".join(tags))
+            req.add_header("Tags", _hdr(tags if isinstance(tags, str) else ",".join(tags)))
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 code = getattr(resp, "getcode", lambda: 200)()
@@ -77,6 +94,10 @@ class NtfyNotifier(object):
             return False, "HTTP %s %s" % (e.code, e.reason)
         except (urllib.error.URLError, socket.timeout, socket.error, OSError) as e:
             return False, repr(e)[:160]
+        except Exception as e:
+            # 兜底：任何编码/协议层意外（历史上 UnicodeEncodeError 正是从这里
+            # 漏出去、杀死 worker 线程导致告警静默丢失）降级为一次失败记录。
+            return False, "unexpected: %r" % (e,)
 
     def send(self, title, message, priority="default", tags=None,
              dedup_key=None, dedup_window=60.0, min_interval=30.0,
@@ -126,29 +147,46 @@ class NtfyNotifier(object):
             job = self._queue.get()
             if job is None:
                 return
-            # 有限重试（0.5s / 1.0s 退避；阻塞只发生在 worker 线程）
-            ok, reason = False, "no-attempt"
-            for attempt in range(self.max_retries + 1):
-                if attempt:
-                    time.sleep(self.retry_base * attempt)
-                ok, reason = self._do_post(job.title, job.message,
-                                           job.priority, job.tags)
+            self._inflight += 1
+            try:
+                # 有限重试（0.5s / 1.0s 退避；阻塞只发生在 worker 线程）
+                ok, reason = False, "no-attempt"
+                for attempt in range(self.max_retries + 1):
+                    if attempt:
+                        time.sleep(self.retry_base * attempt)
+                    ok, reason = self._do_post(job.title, job.message,
+                                               job.priority, job.tags)
+                    if ok:
+                        break
                 if ok:
-                    break
-            if ok:
-                self.sent_count += 1
-                self._last_global = time.time()
-                self.log("ntfy SENT title=%r prio=%s" % (job.title, job.priority))
-            else:
+                    self.sent_count += 1
+                    self._last_global = time.time()
+                    self.log("ntfy SENT title=%r prio=%s" % (job.title, job.priority))
+                else:
+                    self.fail_count += 1
+                    self.log("ntfy FAIL (not retrying further) title=%r: %s"
+                             % (job.title, reason))
+            except Exception as e:
+                # 兜底：单条 job 的任何意外（编码/日志/统计）只计失败，
+                # 绝不杀死 worker 线程（否则后续告警全部静默丢失）。
                 self.fail_count += 1
-                self.log("ntfy FAIL (not retrying further) title=%r: %s"
-                         % (job.title, reason))
+                try:
+                    self.log("ntfy WORKER-EXC title=%r: %r"
+                             % (getattr(job, "title", "?"), e))
+                except Exception:
+                    pass
+            finally:
+                self._inflight -= 1
 
     def flush(self, timeout=10.0):
-        """阻塞至队列排空或超时（测试/关停收尾用）。"""
+        """阻塞至队列排空**且无 in-flight job**或超时（测试/关停收尾用）。
+
+        历史上只查 queue.empty()：worker 可能已 get() 走最后一条 job 却还没
+        发完，flush 便提前返回——AUTO REBOOT 场景下进程紧接着 exit，最后一条
+        告警（往往是最关键的那条）没发出去。现在同时等 _inflight 归零。"""
         t0 = time.time()
         while time.time() - t0 < timeout:
-            if self._queue.empty():
+            if self._queue.empty() and self._inflight == 0:
                 return True
             time.sleep(0.05)
         return False
