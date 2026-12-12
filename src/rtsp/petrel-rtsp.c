@@ -125,18 +125,21 @@ struct cfg {
 
 static struct cfg g_cfg;
 
-/* ---------- 源帧（每路 latest 双槽缓存） ----------
- * 拉帧线程：recv 到 scratch（无锁），再持锁 memcpy 进"非 latest"槽并
- * 发布（指针交换）；主线程：持同一把锁做 RGA 同步 blit（读完才解锁）。
- * 互斥保证两线程任意时刻至多一个在触碰该路的两个槽，无撕裂、无竞争。 */
+/* ---------- 源帧（每路 latest 双槽缓存，DMA 承载） ----------
+ * 2026-12-13 实测：本板 RGA sysmem->DMA blit 路径不可用（回读 Y≈65 而非
+ * 200，selfcheck 拦截）；probe1/生产 hwpipe 全部走 DMA->DMA 且验证通过。
+ * 故源帧用 DMA 缓冲承载：拉帧线程持锁 memcpy 进"非 latest"槽 +
+ * __clear_cache 后发布（index 交换）；主线程持同一把锁做 RGA 同步 blit
+ * （DMA 源，读完才解锁）。互斥保证两线程至多一个触碰该路的两个槽。 */
 
 struct src {
     char cam[8];
     pthread_mutex_t lock;
-    uint8_t *buf[2];        /* 双发布槽（src_w*src_h*3/2 各一） */
+    bo_t bo[2];             /* 双发布槽（DMA，src_w*src_h NV12 各一） */
+    int fd[2];              /* 各槽 prime fd（RGA DMA 源，整程固定） */
     size_t buf_sz;
     int last_pub;           /* 最近发布的槽 index（拉帧线程据此选另一槽写） */
-    const uint8_t *latest;  /* 已发布的最新帧（主线程 blit 时持 lock 使用） */
+    int latest;             /* 已发布最新帧的槽 index（主线程 blit 时持 lock 用） */
     int have;
     uint64_t ts_rt_ns;      /* latest 的采集时刻（应答头，监控用） */
     uint64_t seq;           /* latest 帧序号 */
@@ -163,16 +166,21 @@ static struct comp g_comp;
 #define MAX_NALU_PER_AU 8
 #define AU_NAL_MAX 32768    /* AU NALU 私有拷贝上限：2Mbps/15fps 帧均 ~13KB，
                              * 峰值留 2.5x 余量；超则弃该 AU 不发 */
-typedef struct { const uint8_t *p; size_t len; int type; } nalu_ref_t;
+/* NALU 在 AU 私有 data[] 内的引用：off = 相对 data 起点的偏移（非指针）。
+ * struct au 经"值拷贝"发布（g_enc.latest = a）——若 nal[].p 是指向局部
+ * a.data 的指针，拷贝后指针悬空（栈复用 -> RTSP 线程读到垃圾/全零）。
+ * 偏移随结构体一起拷贝，恒指向 data[] 内的正确字节。 */
+typedef struct { size_t off; size_t len; int type; } nalu_ref_t;
 struct au {
     nalu_ref_t nal[MAX_NALU_PER_AU];
     int n;
     int is_idr;
     uint64_t seq;
     uint64_t src_seq[2];     /* 本帧配对使用的两路源 seq（监控追溯） */
-    uint8_t data[AU_NAL_MAX];  /* NALU 私有拷贝：nal[i].p 全部指向本区。
+    uint8_t data[AU_NAL_MAX];  /* NALU 私有拷贝：nal[i].off 全部相对本区起点。
                                  * MPP 3 槽 pkt 缓冲会被后续编码复用——AU 必须
-                                 * 持私有副本才能安全跨编码周期被 RTSP 线程读 */
+                                 * 持私有副本才能安全跨编码周期被 RTSP 线程读。
+                                 * 用 off（非指针）使结构体值拷贝后仍自包含。 */
     size_t data_len;
 };
 
@@ -315,15 +323,19 @@ static void *pull_thread(void *arg) {
             uint64_t tv_rt = 0;
             for (int i = 0; i < 8; i++)
                 tv_rt = (tv_rt << 8) | scratch[8 + i];
-            /* 写入"非 latest"槽并原子发布。持锁 memcpy（~460KB，
+            /* 写入"非 latest" DMA 槽并发布。持锁 memcpy（~460KB，
              * 本机 memcpy ~200MB/s -> ~2ms）：与主线程的持锁 blit 互斥，
              * 两线程永不同时触碰同一槽（双槽轮转）。15fps 下每槽 66ms
-             * 写一次，无饥饿。 */
+             * 写一次，无饥饿。CPU 写入 DMA 缓冲后必须 __clear_cache
+             * 把数据踢出 CPU cache 到 DRAM——否则 RGA（MMU DMA 读）
+             * 读到旧数据（本板 sysmem 路径回读 65 的同类根因）。 */
             pthread_mutex_lock(&s->lock);
-            uint8_t *wslot = s->buf[1 - s->last_pub];
+            int widx = 1 - s->last_pub;
+            uint8_t *wslot = (uint8_t *)s->bo[widx].ptr;
             memcpy(wslot, scratch + 16, nv12_sz);
-            s->last_pub = 1 - s->last_pub;
-            s->latest = wslot;
+            __clear_cache((char *)wslot, (char *)wslot + nv12_sz);
+            s->last_pub = widx;
+            s->latest = widx;
             s->ts_rt_ns = tv_rt;
             s->have = 1;
             s->seq++;
@@ -409,13 +421,17 @@ static void lost_text_render(void) {
 static void half_black(int slot, int half) {
     if (!g_comp.ok) return;
     bo_t *bo = &g_comp.dst_bo[slot];
-    size_t ysz = (size_t)g_cfg.out_w * (size_t)g_cfg.out_h / 2;   /* 半区 Y */
+    size_t ysz = (size_t)g_cfg.out_w * (size_t)g_cfg.out_h / 2;   /* 半区 Y 字节 */
     uint8_t *yp = (uint8_t *)bo->ptr + (size_t)half * ysz;
-    size_t uv_off = (size_t)g_cfg.out_w * g_cfg.out_h;
-    uint8_t *uvp = (uint8_t *)bo->ptr + uv_off + (size_t)half * ysz / 2;
+    size_t uv_off = (size_t)g_cfg.out_w * g_cfg.out_h;            /* 全帧 UV 平面起点 */
+    size_t half_uv_bytes = ysz / 2;                                /* 半区 UV 字节数（w*(h/2)/2） */
+    uint8_t *uvp = (uint8_t *)bo->ptr + uv_off + (size_t)half * half_uv_bytes;
     memset(yp, 16, ysz);                 /* Y=16 = 黑（限幅） */
-    for (size_t i = 0; i < ysz / 2; i++) { uvp[i * 2] = 128; uvp[i * 2 + 1] = 128; }
-    __clear_cache((char *)yp, (char *)yp + ysz + ysz / 2);
+    for (size_t i = 0; i < half_uv_bytes / 2; i++) {               /* UV 对数 = 字节数/2 */
+        uvp[i * 2] = 128; uvp[i * 2 + 1] = 128;
+    }
+    __clear_cache((char *)yp, (char *)yp + ysz);
+    __clear_cache((char *)uvp, (char *)uvp + half_uv_bytes);
     rga_info_t si = {0}, di = {0};
     si.fd = g_comp.lost_fd; si.virAddr = g_comp.lost_bo.ptr; si.mmuFlag = 1;
     si.format = RK_FORMAT_RGBA_8888;
@@ -457,17 +473,29 @@ static int comp_init(void) {
     return 0;
 }
 
-/* 自检 blit（MPP init 之前！hwpipe 铁律）：sysmem src 填灰 -> blit 上半
- * -> 回读。同时验证 sysmem->DMA blit 路径（主循环同款）。 */
+/* 自检 blit（MPP init 之前！hwpipe 铁律）：DMA src 填灰 -> blit 上半 ->
+ * 回读。验证 DMA->DMA blit 路径（主循环 blit_half 同款；本板 sysmem 源
+ * 实测不可用，回读 Y≈65，故自检与生产都走 DMA 源）。 */
 static int comp_selfcheck(void) {
-    static uint8_t chk[1024 * 768 * 3 / 2];
+    /* 临时静态 DMA 缓冲：整程分配一次不 free（c_RkRgaFree 在本板每次
+     * 泄漏 1 fd；启动自检一次，退出由内核回收，不影响长驻行为） */
+    static bo_t chk_bo;
+    static int chk_fd = -1;
     int w = (int)g_cfg.src_w, h = (int)g_cfg.src_h;
     size_t ysz = (size_t)w * h;
+    if (chk_fd < 0) {
+        if (c_RkRgaGetAllocBuffer(&chk_bo, w, h, 12) != 0)
+            { log_line("selfcheck: DMA src alloc FAIL"); return -1; }
+        c_RkRgaGetMmap(&chk_bo);
+        c_RkRgaGetBufferFd(&chk_bo, &chk_fd);
+        if (chk_fd < 0 || !chk_bo.ptr) { log_line("selfcheck: DMA src fd FAIL"); return -1; }
+    }
+    uint8_t *chk = (uint8_t *)chk_bo.ptr;
     memset(chk, 200, ysz);
     for (size_t i = 0; i < ysz / 2; i++) { chk[ysz + i * 2] = 128; chk[ysz + i * 2 + 1] = 128; }
     __clear_cache((char *)chk, (char *)chk + ysz * 3 / 2);
     rga_info_t si = {0}, di = {0};
-    si.fd = -1; si.virAddr = chk; si.mmuFlag = 0;
+    si.fd = chk_fd; si.virAddr = chk_bo.ptr; si.mmuFlag = 1;
     si.format = RK_FORMAT_YCbCr_420_SP;
     rga_set_rect(&si.rect, 0, 0, w, h, w, h, RK_FORMAT_YCbCr_420_SP);
     di.fd = g_comp.dst_fd[0]; di.virAddr = g_comp.dst_bo[0].ptr; di.mmuFlag = 1;
@@ -477,23 +505,24 @@ static int comp_selfcheck(void) {
     __clear_cache(g_comp.dst_bo[0].ptr,
                   (char *)g_comp.dst_bo[0].ptr + g_comp.dst_bo[0].size);
     int yv = ((uint8_t *)g_comp.dst_bo[0].ptr)[(g_cfg.out_h / 4) * g_cfg.out_w + g_cfg.out_w / 2];
-    log_line("selfcheck: sysmem->DMA blit rc=%d mid_Y=%d (want ~200)", rc, yv);
+    log_line("selfcheck: DMA->DMA blit rc=%d mid_Y=%d (want ~200)", rc, yv);
     if (rc != 0 || abs(yv - 200) > 4) {
-        log_line("SELFCHECK FAIL -> sysmem blit 路径不可用，回退方案需评估");
+        log_line("SELFCHECK FAIL -> DMA blit 路径不可用，无法合成");
         return -1;
     }
     return 0;
 }
 
-/* 半区合成：src（sysmem NV12，**调用方必须持有 src->lock**）-> dst 半区。
+/* 半区合成：src（DMA NV12，**调用方必须持有 src->lock**）-> dst 半区。
  * RGA 同步 blit：读完整段调用才返回，锁内执行保证拉帧线程不会在 blit
  * 期间覆写 src 槽（双槽轮转 + 持锁互斥，见 struct src 注释）。
- * sysmem src（fd=-1, mmuFlag=0）路径经 comp_selfcheck 验证。 */
-static int blit_half(int slot, int half, const uint8_t *src_nv12) {
+ * DMA 源（si.fd + mmuFlag=1）：本板 sysmem 源实测不可用（selfcheck 拦截），
+ * 用 probe1/hwpipe 同款 DMA->DMA 路径，经 comp_selfcheck 验证。 */
+static int blit_half(int slot, int half, struct src *s, int sidx) {
     int w = (int)g_cfg.src_w, h = (int)g_cfg.src_h;
     bo_t *dbo = &g_comp.dst_bo[slot];
     rga_info_t si = {0}, di = {0};
-    si.fd = -1; si.virAddr = (void *)src_nv12; si.mmuFlag = 0;
+    si.fd = s->fd[sidx]; si.virAddr = s->bo[sidx].ptr; si.mmuFlag = 1;
     si.format = RK_FORMAT_YCbCr_420_SP;
     rga_set_rect(&si.rect, 0, 0, w, h, w, h, RK_FORMAT_YCbCr_420_SP);
     di.fd = g_comp.dst_fd[slot]; di.virAddr = dbo->ptr; di.mmuFlag = 1;
@@ -580,14 +609,16 @@ static void extract_sps_pps(const uint8_t *p, size_t len) {
                  p[off + 2] == 0 && p[off + 3] == 1) sc = 4;
         if (!sc) { off++; continue; }
         size_t start = off + sc;
-        size_t nxt = start;
-        while (nxt + 2 < len) {
-            if (p[nxt] == 0 && p[nxt + 1] == 0 &&
-                (p[nxt + 2] == 1 || (p[nxt + 2] == 0 && nxt + 4 <= len && p[nxt + 3] == 1)))
+        size_t nxt = len;   /* 默认延伸到包尾（同 enc_one 修复） */
+        size_t q = start;
+        while (q + 2 < len) {
+            if (p[q] == 0 && p[q + 1] == 0 &&
+                (p[q + 2] == 1 || (p[q + 2] == 0 && q + 4 <= len && p[q + 3] == 1))) {
+                nxt = q;
                 break;
-            nxt++;
+            }
+            q++;
         }
-        if (nxt >= len) nxt = len;
         int t = p[start] & 0x1F;
         if (t == 7 && nxt - start <= sizeof g_enc.sps) {
             memcpy(g_enc.sps, p + start, nxt - start);
@@ -632,14 +663,20 @@ static int enc_one(int slot, uint64_t seq_rgb, uint64_t seq_nir) {
                          ptr[off + 2] == 0 && ptr[off + 3] == 1) sc = 4;
                 if (!sc) { off++; continue; }
                 size_t start = off + sc;
-                size_t nxt = start;
-                while (nxt + 2 < l) {
-                    if (ptr[nxt] == 0 && ptr[nxt + 1] == 0 &&
-                        (ptr[nxt + 2] == 1 || (ptr[nxt + 2] == 0 && nxt + 4 <= l && ptr[nxt + 3] == 1)))
+                /* nxt 默认 = l（末 NALU 延伸到包尾）；仅当真正找到下一
+                 * startcode 才截短。旧版循环在 nxt=l-2 处退出且 `nxt>=l`
+                 * 不成立 -> 末 NALU 被砍 2 字节 -> CABAC 尾 underflow
+                 * （"error while decoding last MB, bytestream -N"）。 */
+                size_t nxt = l;
+                size_t p = start;
+                while (p + 2 < l) {
+                    if (ptr[p] == 0 && ptr[p + 1] == 0 &&
+                        (ptr[p + 2] == 1 || (ptr[p + 2] == 0 && p + 4 <= l && ptr[p + 3] == 1))) {
+                        nxt = p;
                         break;
-                    nxt++;
+                    }
+                    p++;
                 }
-                if (nxt >= l) nxt = l;
                 int t = ptr[start] & 0x1F;
                 if ((t == 1 || t == 5 || t == 7 || t == 8) && a.n >= MAX_NALU_PER_AU) {
                     au_ok = 0;   /* NALU 超限：残缺 AU 拒发 */
@@ -651,7 +688,7 @@ static int enc_one(int slot, uint64_t seq_rgb, uint64_t seq_nir) {
                         au_ok = 0;
                         break;
                     }
-                    a.nal[a.n].p = a.data + a.data_len;   /* 指向私有拷贝 */
+                    a.nal[a.n].off = a.data_len;          /* 相对 data 起点的偏移 */
                     memcpy(a.data + a.data_len, (const uint8_t *)ptr + start, nl);
                     a.data_len += nl;
                     a.nal[a.n].len = nl;
@@ -806,11 +843,22 @@ static const char *hdr_get(const char *buf, size_t len, const char *key) {
     return NULL;
 }
 
-/** 完整 URL 的 path 与配置不符（有 path 且不等于 g_cfg.path）→ 1 */
+/** 完整 URL 的 path 与配置不符（有 path 且不等于 g_cfg.path）→ 1。
+ *  url 形如 rtsp://host[:port][<path>]：先过 "://" 再取第一个 '/'，
+ *  否则误把 scheme 分隔符当 path 起点（曾致 DESCRIBE 恒 404）。
+ *  放行：无 path（默认流）/ 精确 path / path 的 track 子路径
+ *  （RFC 2326：SETUP URL = 流 path + "/" + SDP a=control 值，
+ *  如 /combined/track1）。 */
 static int rtsp_url_path_mismatch(const char *url) {
-    const char *p = strchr(url, '/');
-    if (p == NULL) return 0;                       /* 无 path = 默认流 */
-    return strcmp(p, g_cfg.path) != 0;
+    const char *auth = strstr(url, "://");
+    const char *p = auth ? auth + 3 : url;
+    const char *slash = strchr(p, '/');
+    if (slash == NULL || *slash == 0) return 0;    /* 无 path = 默认流，放行 */
+    if (strcmp(slash, g_cfg.path) == 0) return 0;  /* 精确流 URL */
+    size_t pl = strlen(g_cfg.path);
+    if (strncmp(slash, g_cfg.path, pl) == 0 && slash[pl] == '/')
+        return 0;                                  /* track 子路径（SETUP） */
+    return 1;
 }
 
 static int rtsp_handle_request(struct rtsp_cli *c) {
@@ -988,8 +1036,11 @@ static int au_send(struct rtsp_cli *c, const struct au *a, uint32_t ts) {
         if (t == 7 || t == 8) continue;
         done++;
         int mark = (done == n_slices);
+        /* off 相对本 AU 的 data[] 起点解析（a = g_enc.latest，静态稳定） */
+        if (a->nal[i].off + a->nal[i].len > a->data_len)
+            return -1;   /* 越界防护：AU 元数据损坏，拒发 */
         if (rtp_nalu(c->fd, c->wbuf, &c->seq, ts, mark,
-                     a->nal[i].p, a->nal[i].len) < 0)
+                     a->data + a->nal[i].off, a->nal[i].len) < 0)
             return -1;
     }
     return 0;
@@ -1413,21 +1464,29 @@ int main(int argc, char **argv) {
              g_cfg.gop, g_cfg.port, g_cfg.path, g_cfg.src_w, g_cfg.src_h,
              g_cfg.stall_ms);
 
-    /* --- 源帧缓存（双槽） --- */
+    /* --- RGA 合成器（自检先于一切 MPP，hwpipe 铁律） --- */
+    if (comp_init() != 0) return 3;
+
+    /* --- 源帧缓存（双槽 DMA：c_RkRgaGetAllocBuffer 需 RGA 已 init；
+     * DMA 源 blit 用——本板 sysmem 源实测不可用） --- */
     size_t src_sz = (size_t)g_cfg.src_w * g_cfg.src_h * 3 / 2;
     for (int i = 0; i < 2; i++) {
         struct src *s = &g_src[i];
         snprintf(s->cam, sizeof s->cam, "%s", i == 0 ? "rgb" : "nir");
         pthread_mutex_init(&s->lock, NULL);
-        s->buf[0] = malloc(src_sz);
-        s->buf[1] = malloc(src_sz);
         s->buf_sz = src_sz;
-        s->latest = s->buf[0];
-        if (!s->buf[0] || !s->buf[1]) { log_line("src buf alloc FAIL"); return 2; }
+        s->latest = 0;
+        for (int k = 0; k < 2; k++) {
+            if (c_RkRgaGetAllocBuffer(&s->bo[k], g_cfg.src_w, g_cfg.src_h, 12) != 0) {
+                log_line("src %s slot%d DMA alloc FAIL", s->cam, k);
+                return 2;
+            }
+            c_RkRgaGetMmap(&s->bo[k]);
+            c_RkRgaGetBufferFd(&s->bo[k], &s->fd[k]);
+            if (s->fd[k] < 0 || !s->bo[k].ptr) { log_line("src slot fd/mmap FAIL"); return 2; }
+        }
+        log_line("src %s ready: 2 DMA slots (fd=%d/%d)", s->cam, s->fd[0], s->fd[1]);
     }
-
-    /* --- RGA 合成器（自检先于一切 MPP，hwpipe 铁律） --- */
-    if (comp_init() != 0) return 3;
     if (comp_selfcheck() != 0) return 4;
 
     /* --- MPP 编码器（init 失败走显式 destroy 后 exit——hwpipe 同款，
@@ -1461,9 +1520,10 @@ int main(int argc, char **argv) {
     if (rtsp_listen_init() != 0) return 7;
 
     pthread_t pull_th[2], rtsp_th, mon_th, stats_th;
+    static struct pull_arg pa[2];   /* 静态：&pa[i] 各自稳定，线程启动前不释放 */
     for (int i = 0; i < 2; i++) {
-        struct pull_arg pa = { i };
-        if (pthread_create(&pull_th[i], NULL, pull_thread, &pa) != 0) {
+        pa[i].idx = i;
+        if (pthread_create(&pull_th[i], NULL, pull_thread, &pa[i]) != 0) {
             log_line("pull thread %s create FAIL", g_src[i].cam);
             return 8;
         }
@@ -1485,66 +1545,55 @@ int main(int argc, char **argv) {
          * 永不同时读写同一 buffer。锁窗口 = blit ~1.3ms，15fps 拉帧
          * （66ms/次）无饥饿。 */
         struct src *r = &g_src[0], *n = &g_src[1];
-        const uint8_t *rgbf = NULL, *nirf = NULL;
         int rgb_lost = 0, nir_lost = 0;
         uint64_t sq_r = 0, sq_n = 0;
         uint64_t ts_r_ns = 0, ts_n_ns = 0;   /* 真实采集时刻（sync_diff 用） */
 
-        pthread_mutex_lock(&r->lock);
-        if (r->have) {
-            uint64_t age = (uint64_t)(now_us() - (int64_t)r->last_ok_us);
-            if (age <= (uint64_t)g_cfg.stall_ms * 1000) {
-                rgbf = r->latest;
-                sq_r = r->seq;
-                ts_r_ns = r->ts_rt_ns;
-            } else {
-                rgb_lost = 1;
-                if (age <= (uint64_t)g_cfg.stall_ms * 1000 + 1000)
-                    log_line("rgb SIGNAL LOST (stale %llus)",
-                             (long long)(age / 1000000));
-            }
-        } else {
-            rgb_lost = 1;
-        }
-        pthread_mutex_unlock(&r->lock);
-        pthread_mutex_lock(&n->lock);
-        if (n->have) {
-            uint64_t age = (uint64_t)(now_us() - (int64_t)n->last_ok_us);
-            if (age <= (uint64_t)g_cfg.stall_ms * 1000) {
-                nirf = n->latest;
-                sq_n = n->seq;
-                ts_n_ns = n->ts_rt_ns;
-            } else {
-                nir_lost = 1;
-                if (age <= (uint64_t)g_cfg.stall_ms * 1000 + 1000)
-                    log_line("nir SIGNAL LOST (stale %llus)",
-                             (long long)(age / 1000000));
-            }
-        } else {
-            nir_lost = 1;
-        }
-        pthread_mutex_unlock(&n->lock);
-
-        /* 2) 合成（每半区：持该路 src 锁做 RGA 同步 blit——读完整段才
-         * 解锁，与拉帧线程的持锁发布互斥，双槽轮转保证不碰同一 buffer） */
+        /* 2) 合成（每半区：同一次持锁内做 stale 判定 + RGA 同步 blit——
+         * 锁内读 latest 槽 index 并 blit，读完整段才解锁，与拉帧线程的
+         * 持锁发布互斥；stale 判定与 blit 同锁窗口，消除"判定到 blit 之间
+         * latest 槽被换"的竞态。锁窗口 = blit ~1.3ms，15fps 拉帧 66ms/次
+         * 无饥饿。） */
         int slot = g_comp.slot;
         g_comp.slot = (g_comp.slot + 1) % 2;
         {
             int rc = 0;
-            if (rgb_lost || !rgbf) {
-                half_black(slot, 0);
+            pthread_mutex_lock(&r->lock);
+            if (r->have) {
+                uint64_t age = (uint64_t)(now_us() - (int64_t)r->last_ok_us);
+                if (age <= (uint64_t)g_cfg.stall_ms * 1000) {
+                    rc = blit_half(slot, 0, r, r->latest);   /* 持锁 blit 当前 latest 槽 */
+                    sq_r = r->seq;
+                    ts_r_ns = r->ts_rt_ns;
+                } else {
+                    rgb_lost = 1;
+                    if (age <= (uint64_t)g_cfg.stall_ms * 1000 + 1000)
+                        log_line("rgb SIGNAL LOST (stale %llus)",
+                                 (long long)(age / 1000000));
+                }
             } else {
-                pthread_mutex_lock(&r->lock);
-                rc = blit_half(slot, 0, rgbf);
-                pthread_mutex_unlock(&r->lock);
+                rgb_lost = 1;
             }
-            if (nir_lost || !nirf) {
-                half_black(slot, 1);
+            pthread_mutex_unlock(&r->lock);
+            pthread_mutex_lock(&n->lock);
+            if (n->have) {
+                uint64_t age = (uint64_t)(now_us() - (int64_t)n->last_ok_us);
+                if (age <= (uint64_t)g_cfg.stall_ms * 1000) {
+                    rc |= blit_half(slot, 1, n, n->latest);
+                    sq_n = n->seq;
+                    ts_n_ns = n->ts_rt_ns;
+                } else {
+                    nir_lost = 1;
+                    if (age <= (uint64_t)g_cfg.stall_ms * 1000 + 1000)
+                        log_line("nir SIGNAL LOST (stale %llus)",
+                                 (long long)(age / 1000000));
+                }
             } else {
-                pthread_mutex_lock(&n->lock);
-                rc |= blit_half(slot, 1, nirf);
-                pthread_mutex_unlock(&n->lock);
+                nir_lost = 1;
             }
+            pthread_mutex_unlock(&n->lock);
+            if (rgb_lost) half_black(slot, 0);
+            if (nir_lost) half_black(slot, 1);
             if (rc != 0) {
                 g_blit_fail++;
                 log_line("compose blit fail slot=%d rc=%d", slot, rc);
