@@ -8,7 +8,7 @@
 
 ---
 
-## 1. 进程拓扑（5 个自治进程）
+## 1. 进程拓扑（6 个自治进程）
 
 ```
                  ┌────────────────────────────────────────────┐
@@ -36,6 +36,16 @@
   │  存储监控 + 系统 ntfy（nas_offline/recovered/low_storage/  │
   │  sync_backlog）；崩溃恢复对账；离线指数退避                 │
   └────────────────────────────────────────────────────────────┘
+
+  ┌────────────────────────────────────────────────────────────┐
+  │ petrel-rtsp (C99, P9.6) —— 只读消费者, 不碰录像/检测通路   │
+  │  拉 pipe-rgb/nir UDS (req_frame 640×480 NV12, 各 15fps)    │
+  │  → RGA 上下垂直拼 640×960 NV12 (DMA→DMA 零 CPU 拷贝)       │
+  │  → MPP H.264 硬编 (High/CABAC CBR 2000kbps 15fps GOP30)    │
+  │  → 自实现 RTSP server (TCP interleaved, 多客户端, 新客自    │
+  │    下一 IDR 加入; 8554/combined)                           │
+  │  stats UDS: /run/petrel/rtsp.sock; 单源掉→半屏黑+角标降级   │
+  └────────────────────────────────────────────────────────────┘
 ```
 
 **隔离原则（PRD §10）**：每相机 pipe/detector 各一个进程，一路崩溃不影响
@@ -47,6 +57,7 @@
 | petrel-pipe ×2 | C99 | `src/pipe/` | 采集/画框/编码/录像 + UDS 服务端 |
 | petrel-detector ×2 | Py3.6 | `src/detector/live.py` | NPU 推理 + 人物事件状态机 + start/stop_rec + 事件 ntfy |
 | petrel-ctrl ×1 | Py3.6 | `src/ctrl/main.py` | NAS 同步队列 + 存储监控 + 系统 ntfy |
+| petrel-rtsp ×1 | C99 | `src/rtsp/` | 双路 UDS 拉帧 → RGA 拼 640×960 → MPP 硬编 → 自实现 RTSP 推流 + stats UDS |
 
 ## 2. 数据通路（每相机）
 
@@ -86,7 +97,34 @@ pipe.request_frame(640×480 NV12)          ← UDS
 NIR 右缘灯/三脚架静态误检用 `box_filter.zones` 空间排除区消除（P5 标定：
 area/wh/conf 单特征均无法分离，空间位置才是完美判别，详见 P5_ACCEPTANCE §4）。
 
-## 3. UDS 协议（`common/proto.{h,py}`，pipe/detector 共享）
+## 2.3 RTSP 推流通路（petrel-rtsp，P9.6）
+
+  ```
+  pipe-rgb UDS req_frame (640×480 NV12, 15fps) ─┐ 拉取线程
+  pipe-nir UDS req_frame (640×480 NV12, 15fps) ─┤  各带 3s 健康窗口
+                                                ▼
+                              源 DMA 双槽缓存（RGA DMA 池, 避免 per-frame alloc）
+                                                ▼
+                        RGA 上下垂直拼 640×960 NV12（DMA→DMA 零 CPU 拷贝）
+                                                ▼
+                        MPP H.264 硬编（High/CABAC, CBR 2000kbps, 15fps, GOP30）
+                                                ▼
+                        自实现 RTSP server（TCP interleaved, 多客户端,
+                        SPS/PPS 前置使新客户端自下一 IDR 起解码）
+                                                ▼
+                        rtsp://<device>:8554/combined
+  ```
+
+  - **只读消费者**：RTSP 进程不参与录像/检测/同步，崩溃或退出只影响推流
+    （PRD §10 隔离原则的延伸；A26 验收）。
+  - **单源降级**：某路 pipe 帧龄 >`stall_ms`(3s) → 该半屏黑 + `SIGNAL LOST`
+    角标，另一路照常，流不中断（A28/A29 验收；边缘触发日志防风暴）。
+  - **stats UDS**：`/run/petrel/rtsp.sock`（5B 头 0x05 + JSON：双源 seq/帧龄/
+    sync_diff 分布/编码错误/客户端数/RSS；soak 采样器每 10s 采集，A27）。
+  - 设计/实测依据见 `docs/RTSP_DESIGN.md` + `docs/RTSP_PROBE_RESULTS.md`；
+    验收 A16–A29 见 `TEST_PLAN.md` P9.8 / `TEST_REPORT.md`。
+
+  ## 3. UDS 协议（`common/proto.{h,py}`，pipe/detector 共享）
 
 - socket：`/run/petrel/pipe-<cam>.sock`（`/run` tmpfs，重启清空）
 - 帧：`[1B type][4B big-endian length][payload]`，payload 为 UTF-8 JSON
@@ -165,8 +203,9 @@ ctrl 启动时合并：凭据**只填充** config 缺省字段，config 显式�
 ## 8. 生命周期与 systemd
 
 `deploy/systemd/`：`petrel-pipe-{rgb,nir}` → `petrel-detector-{rgb,nir}`
-（Wants/After 对应 pipe）+ `petrel-ctrl`（Wants network-online）。全部
-`Restart=always`。pipe SIGTERM 收尾 = 停录像（ffmpeg 正常落 moof）后
+（Wants/After 对应 pipe）+ `petrel-rtsp`（After 两路 pipe；启动前
+`ExecStartPre` 建 `/run/petrel`）+ `petrel-ctrl`（Wants network-online）。
+全部 `Restart=always`。pipe SIGTERM 收尾 = 停录像（ffmpeg 正常落 moof）后
 `_exit(0)`（MPP 1.4.0 静态析构会 abort，长驻期不 create/destroy MPP）；
 detector SIGTERM = 停进行中录像 + flush ntfy 后退出，重启状态机从 IDLE
 重建；pipe 启动清理 stale `.incomplete`/`.pid`；ctrl 启动 flock 单实例 +

@@ -1,0 +1,29 @@
+[Unit]
+Description=Petrel NVR — RTSP combined stream (RGB top / NIR bottom, 640x960 H.264)
+Documentation=file:/opt/petrel/docs/RTSP_DESIGN.md
+Wants=petrel-pipe-rgb.service petrel-pipe-nir.service petrel-time-sync.service
+After=network.target local-fs.target petrel-pipe-rgb.service petrel-pipe-nir.service petrel-time-sync.service
+
+[Service]
+Type=simple
+User=firefly
+Group=firefly
+# /run/petrel（tmpfs）由 pipe 与 rtsp 共享：pipe 的 ExecStartPre 也会建；
+# 此处重复（幂等）使 rtsp 单独 restart 时目录必在（mkdir EEXIST 容忍）。
+ExecStartPre=+/bin/sh -c "mkdir -p /run/petrel && chown firefly:firefly /run/petrel"
+ExecStart=/opt/petrel/bin/petrel-rtsp
+# 单进程自治（PRD §10 隔离）：拉两路 UDS overlay 帧 + RGA 合成 + MPP 硬编
+# + 自实现 RTSP TCP interleaved server。崩溃/重启绝不影响 pipe/detector/
+# ctrl/ntfy/time-sync；pipe 单路丢失时 rtsp 半屏降级（黑+overlay），
+# 双路丢失全黑，流永不中断。
+Restart=always
+RestartSec=2
+# 退出语义：0=正常；1=编码停摆 30s 判死 / RSS 超上限（monitor 自杀，
+# systemd 重启恢复）；2-8=初始化失败（配置/DMA/RGA/MPP/监听），
+# 重启可能反复失败 -> systemd 自动进 failed 态，人工介入。
+Nice=5
+LimitNOFILE=4096
+Environment=LD_LIBRARY_PATH=/opt/petrel/lib
+
+[Install]
+WantedBy=multi-user.target

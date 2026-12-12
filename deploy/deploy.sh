@@ -67,7 +67,7 @@ srun() {
 
 # ---------------------------------------------------------------- 停止/卸载
 if [ "$ACTION" = "stop" ]; then
-  for u in petrel-ctrl petrel-detector-nir petrel-detector-rgb petrel-pipe-nir petrel-pipe-rgb petrel-ntfy; do
+  for u in petrel-ctrl petrel-detector-nir petrel-detector-rgb petrel-pipe-nir petrel-pipe-rgb petrel-ntfy petrel-rtsp; do
     run "systemctl disable --now $u 2>/dev/null || true"
   done
   echo "已停止并禁用全部 petrel 服务（数据保留在 $INSTALL/data）"
@@ -102,7 +102,8 @@ run "chown -R firefly:firefly $INSTALL && chmod 755 $INSTALL"
 echo "==> [3/6] 安装源码与配置"
 # 打包源码（相对 ROOT）：common/ src/detector/ src/ctrl/ config/ deploy/systemd/
 # 以及已构建二进制（若存在）
-TAR_ITEMS="common src/detector src/ctrl src/pipe config deploy/systemd"
+TAR_ITEMS="common src/detector src/ctrl src/pipe src/rtsp config deploy/systemd"
+[ -f "$ROOT/src/rtsp/petrel-rtsp" ] && TAR_ITEMS="$TAR_ITEMS src/rtsp/petrel-rtsp"
 [ -f "$ROOT/src/pipe/petrel-pipe" ] && TAR_ITEMS="$TAR_ITEMS src/pipe/petrel-pipe"
 ( cd "$ROOT" && tar czf "$TARBALL" $TAR_ITEMS )
 if [ "$LOCAL" -eq 1 ]; then
@@ -120,6 +121,7 @@ run "S=/tmp/petrel-deploy-src
     cp -r $S/config/config.example.yaml $INSTALL/config/config.example.yaml
     [ -f $INSTALL/config/config.local.yaml ] || cp $S/config/config.example.yaml $INSTALL/config/config.local.yaml
     if [ -f $S/src/pipe/petrel-pipe ]; then cp $S/src/pipe/petrel-pipe $INSTALL/bin/petrel-pipe; chmod +x $INSTALL/bin/petrel-pipe; fi
+    if [ -f $S/src/rtsp/petrel-rtsp ]; then cp $S/src/rtsp/petrel-rtsp $INSTALL/bin/petrel-rtsp; chmod +x $INSTALL/bin/petrel-rtsp; fi
     find $INSTALL -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true"
 echo "    源码已安装（config.local.yaml 首启生成，已存在则保留）"
 
@@ -156,9 +158,15 @@ if ! run "test -x $INSTALL/bin/petrel-pipe"; then
   # 设备端 cmake 构建：tar 已含 src/pipe/*.c + common/（proto.h）
   run "rm -rf /tmp/petrel-cbuild && mkdir -p /tmp/petrel-cbuild
        cp -r /tmp/petrel-deploy-src/src/pipe /tmp/petrel-cbuild/pipe
+       cp -r /tmp/petrel-deploy-src/src/rtsp /tmp/petrel-cbuild/rtsp
        cp -r /tmp/petrel-deploy-src/common /tmp/petrel-cbuild/common"
   run "test -n \"\$(ls /tmp/petrel-cbuild/pipe/*.c 2>/dev/null)\" || { echo 'C 源码缺失，无法构建 petrel-pipe'; exit 1; }"
   run "cd /tmp/petrel-cbuild && mkdir -p build && cd build && cmake ../pipe -DCMAKE_BUILD_TYPE=Release && make -j2 && cp petrel-pipe $INSTALL/bin/petrel-pipe && chmod +x $INSTALL/bin/petrel-pipe"
+fi
+
+# petrel-rtsp（P9.6：自实现 RTSP 推流；设备端 cmake 构建，与 pipe 同款硬件库路径）
+if ! run "test -x $INSTALL/bin/petrel-rtsp"; then
+  run "cd /tmp/petrel-cbuild && mkdir -p build-rtsp && cd build-rtsp && cmake ../rtsp -DCMAKE_BUILD_TYPE=Release && make -j2 && cp petrel-rtsp $INSTALL/bin/petrel-rtsp && chmod +x $INSTALL/bin/petrel-rtsp"
 fi
 
 # ntfy 自托管通知服务器（P8.1：替代公共 ntfy.sh，无配额/不经公共云）
@@ -174,7 +182,7 @@ fi
 run "id ntfy >/dev/null 2>&1 || $SUDO useradd -r -s /usr/sbin/nologin -d /var/lib/ntfy -m ntfy"
 
 # systemd 单元
-for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp; do
   if [ "$LOCAL" -eq 1 ]; then
     cp "/tmp/petrel-deploy-src/deploy/systemd/$u.service" "/etc/systemd/system/$u.service"
   else
@@ -182,17 +190,17 @@ for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-
   fi
 done
 run "systemctl daemon-reload"
-for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp; do
   run "systemctl enable $u"
 done
 # /run/petrel（tmpfs）由 pipe main.c / ctrl smb_sync 以 firefly 身份自建（P9：
 # 单位不带 RuntimeDirectory，避免 systemd 在 stop 时清目录殃及在跑的 socket）
 run "mkdir -p /run/petrel 2>/dev/null || true"
-for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp; do
   run "systemctl restart $u"
 done
 sleep 3
-run "systemctl --no-pager --lines=0 status petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl 2>/dev/null | grep -E 'Active:' || true"
+run "systemctl --no-pager --lines=0 status petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp 2>/dev/null | grep -E 'Active:' || true"
 
 # 清理
 [ "$LOCAL" -eq 1 ] && rm -f "$TARBALL"
@@ -206,5 +214,6 @@ echo "   录像:   $INSTALL/data/recordings/<cam>/<date>/"
 echo "   队列:   $INSTALL/data/state/sync_queue.db"
 echo "   配置:   $INSTALL/config/config.local.yaml"
 echo "   通知:   自建 ntfy  http://<设备IP>:8080  topic=petrel（手机 app 订阅）"
-echo "   验证:   见 TEST_REPORT.md（A01-A15）"
+echo "   推流:   rtsp://<设备IP>:8554/combined  (上 RGB / 下 NIR)"
+echo "   验证:   见 TEST_REPORT.md（A01-A15 + P9.8 A16-A29）"
 echo "============================================================"

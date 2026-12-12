@@ -125,6 +125,37 @@ ctrl:
                                         # 竞态；P6 加。正常文件多等 1-2 个 poll 周期）
 ```
 
+### rtsp（petrel-rtsp 读，P9.6）
+
+```yaml
+rtsp:
+  enabled: true            # 预留（当前由 systemd petrel-rtsp.service 管理启停）
+  port: 8554               # RTSP 监听端口
+  path: /combined          # 流路径（rtsp://<设备IP>:8554/combined）
+  fps: 15                  # 推流帧率（拉帧/合成/编码同节拍）
+  out_width: 640           # 合成输出宽（须偶数 >=16；V1.1 定案 640）
+  out_height: 960          # 合成输出高（=2*src_h，1:1 原生拼接，无缩放）
+  bitrate_kbps: 2000       # H.264 CBR（High/100 4.0，CABAC+trans8x8）
+  gop: 30                  # IDR 间隔；客户端中途接入等下一个 IDR 起播
+  max_sync_diff_ms: 100    # 两路帧最大配对差（监控 sync_diff 统计阈值）
+  stall_ms: 3000           # 单路 stale 判定 → 半屏黑 + SIGNAL LOST 叠加
+  max_clients: 4           # 并发客户端上限（tinyCam 可能开 2 连接）
+  log_interval_sec: 60     # cycle60s 周期日志（含 sync_diff 分布/blit 均值）
+  mem_limit_mb: 300        # RSS 上限，超过自杀由 systemd 重启
+  compositor: rga          # rga=硬件合成（生产）| cpu=A19 验收对照（禁用，~50x 慢）
+```
+
+**行为说明**：
+- 源分辨率跟随 `capture:` 段（当前 640×480），`out_h/2 != src_h` 时 WARN
+  （RGA 缩放，非 1:1）。
+- 帧龄目标 **frame-age P99 < 100ms**（非 RTT）；拉帧每路 ~15fps，
+  CPU 开销预算 ≤10%/路（Probe-3 实测 3-5%）。
+- 单路 pipe 丢失/重启 → 该半屏降级（黑 + SIGNAL LOST 文字），流不断；
+  双路丢失 → 全黑 + 双标记。日志边沿触发（LOST/RECOVERED 各一条）。
+- 编码停摆 30s（曾出包）→ 进程 exit(1) → systemd 重启（自愈）。
+- 统计 UDS：`/run/petrel/rtsp.sock`（`PRT_STATS` 协议，sampler 可采样
+  fps_actual / blit / sync_diff / RSS）。
+
 ### ntfy（detector + ctrl 读）
 
 ```yaml

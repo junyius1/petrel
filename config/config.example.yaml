@@ -148,6 +148,29 @@ ctrl:
   file_age_guard_sec: 10                # 只同步 mtime 超过此秒数的文件（避开 pipe
                                         # 录制收尾的极短竞态窗口；P6 A14 实测后加）
 
+rtsp:
+  # P9.6：petrel-rtsp 推流（第六个自治进程，systemd petrel-rtsp.service）。
+  # 拉两路 pipe 的 PRT_REQUEST_OVERLAY 帧（含检测框/时间戳，编码前状态），
+  # RGA 合成 640x960（上 RGB / 下 NIR，1:1 原生拼接），MPP H.264 硬编，
+  # 自实现 RTSP server（TCP interleaved only，多客户端，join-at-IDR）。
+  # 隔离原则（PRD §10）：本进程崩溃/重启绝不影响 pipe/detector/ctrl/录像；
+  # 单路 pipe 丢失 → 对应半屏黑 + SIGNAL LOST 叠加，流永不中断。
+  enabled: true                    # （预留；当前有进程即启用，P9.7 后由 systemd 管理）
+  port: 8554                       # RTSP 监听端口
+  path: /combined                  # 流路径（完整 URL rtsp://<ip>:8554/combined）
+  fps: 15                          # 推流帧率（PRD 定案 15fps；拉帧/合成/编码同拍）
+  out_width: 640                   # 合成输出宽（须偶数 >=16；V1.1 定案 640）
+  out_height: 960                  # 合成输出高（= 2*src_h，1:1 拼接无缩放）
+  bitrate_kbps: 2000               # H.264 CBR 目标码率（High/100 4.0 CABAC trans8x8）
+  gop: 30                          # IDR 间隔（帧）；客户端 join 时等下一个 IDR
+  max_sync_diff_ms: 100            # 两路帧最大配对时间差（监控 sync_diff 阈值）
+  stall_ms: 3000                   # 单路 stale 判定：超过则半屏降级（黑+overlay）
+  max_clients: 4                   # 并发 RTSP 客户端上限（tinyCam 可能开 2 连接）
+  log_interval_sec: 60             # 周期日志（cycle60s 风格，含 sync_diff 分布）
+  mem_limit_mb: 300                # RSS 上限，超过自杀重启（防 MPP 慢泄漏累积）
+  compositor: rga                  # rga=硬件合成（生产）| cpu=A19 对照测试（禁用！
+                                   #  CPU 软合成 ~50x 慢，15fps 必欠帧）
+
 ntfy:
   enabled: true
   url: http://127.0.0.1:8080        # 设备自建 ntfy（systemd petrel-ntfy.service，
