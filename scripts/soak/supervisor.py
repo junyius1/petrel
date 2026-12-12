@@ -41,6 +41,8 @@ COMPONENTS = [
                  "--cam", "nir", "--config", CFG], B + "/src/detector"),
     ("ctrl", [sys.executable, B + "/src/ctrl/main.py",
               "--config", CFG], B + "/src/ctrl"),
+    # P9.6（A27 round 9）：RTSP 推流进程纳入长稳（RSS/重启计数/日志停滞探测）
+    ("rtsp", [B + "/petrel-rtsp"], B),
 ]
 
 END_TS = time.time() + DURATION_SEC
@@ -62,6 +64,8 @@ LIVENESS = {
     "det_rgb":  {"kind": "log", "stale_sec": 300, "grace": 120, "fail_need": 2},
     "det_nir":  {"kind": "log", "stale_sec": 300, "grace": 120, "fail_need": 2},
     "ctrl":     {"kind": "log", "stale_sec": 300, "grace": 120, "fail_need": 2},
+    # rtsp：与 det/ctrl 同款 60s cycle60s 日志（log 型探测）
+    "rtsp":     {"kind": "log", "stale_sec": 300, "grace": 120, "fail_need": 2},
 }
 PING_HDR = struct.Struct(">BI")
 LV_PROBE = 30          # 存活探测间隔（秒）

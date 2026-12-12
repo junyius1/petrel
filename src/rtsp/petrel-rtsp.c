@@ -121,6 +121,8 @@ struct cfg {
     char ntfy_topic[64];
     char ntfy_url[96];      /* ntfy HTTP 端点（默认 http://127.0.0.1:8080） */
     int mem_limit_mb;
+    char compositor[16];    /* rga（生产，默认）| cpu（A19 A/B 对照，仅测试） */
+    int cpu_compose;        /* compositor==cpu 时的开关 */
 };
 
 static struct cfg g_cfg;
@@ -246,6 +248,8 @@ static volatile sig_atomic_t g_pipeline_dead = 0;
 static volatile sig_atomic_t g_mem_leak = 0;
 
 static uint64_t g_blit_ok, g_blit_fail;
+static uint64_t g_blit_time_us;   /* 单帧两半区 blit 总耗时累计（A19 证据②：均值 <2ms） */
+static int g_sync_over_run = 0;   /* 连续超差帧计数（P9.8 A28 边缘告警） */
 static uint64_t g_compose_n;
 
 /* sync_diff 环形（监控线程周期聚合） */
@@ -530,6 +534,32 @@ static int blit_half(int slot, int half, struct src *s, int sidx) {
     rga_set_rect(&di.rect, 0, half * h, g_cfg.out_w, h,
                  g_cfg.out_w, g_cfg.out_h, RK_FORMAT_YCbCr_420_SP);
     return c_RkRgaBlit(&si, &di, NULL);
+}
+
+/* CPU 合成（A19 验收 A/B 对照专用：rtsp.compositor=cpu，生产禁用）。
+ * 1:1 同尺寸 NV12（src 与 dst 半区均 640x480，stride 相同）：Y 行 +
+ * UV 行直拷，无缩放/色域转换。预期比 RGA 慢 ~50x（~100ms/帧 vs 1.3ms），
+ * 用于证明生产路径确为 RGA 硬件合成。PRD §16.3 不得静默降级：
+ * cpu 模式启动时 WARN 日志明示（仅测试模式，不进生产构建）。 */
+static int blit_half_cpu(int slot, int half, struct src *s, int sidx) {
+    int w = (int)g_cfg.src_w, h = (int)g_cfg.src_h;
+    bo_t *dbo = &g_comp.dst_bo[slot];
+    uint8_t *sp = (uint8_t *)s->bo[sidx].ptr;
+    uint8_t *dp = (uint8_t *)dbo->ptr + (size_t)half * (size_t)w * (size_t)h;
+    size_t ysz = (size_t)w * (size_t)h;
+    for (int row = 0; row < h; row++)
+        memcpy(dp + (size_t)row * (size_t)w, sp + (size_t)row * (size_t)w, (size_t)w);
+    uint8_t *su = sp + ysz, *du = dp + ysz;
+    for (int row = 0; row < h / 2; row++)
+        memcpy(du + (size_t)row * (size_t)w, su + (size_t)row * (size_t)w, (size_t)w);
+    __clear_cache((char *)dp, (char *)dp + ysz * 3 / 2);
+    return 0;
+}
+
+/* compositor 分发（A19：生产 rga；对照 cpu） */
+static int compose_half(int slot, int half, struct src *s, int sidx) {
+    if (g_cfg.cpu_compose) return blit_half_cpu(slot, half, s, sidx);
+    return blit_half(slot, half, s, sidx);
 }
 
 /* ============================================================
@@ -1309,12 +1339,13 @@ static void *monitor_thread(void *arg) {
         pthread_mutex_lock(&g_src[1].lock); sq1 = g_src[1].seq;
         pthread_mutex_unlock(&g_src[1].lock);
         log_line("cycle%ds: clients=%d/%d out=%dx%d@%.1ffps bitrate=%dkbps "
-                 "rga_blit ok/fail=%llu/%llu encode ok/err=%llu/%llu "
+                 "rga_blit ok/fail=%llu/%llu blit_avg=%.2fms encode ok/err=%llu/%llu "
                  "sync_diff n=%d avg=%.0fms max=%.0fms p99=%.0fms "
                  "src rgb seq=%llu nir seq=%llu rss=%ldkB",
                  g_cfg.log_interval_sec, n_playing, g_rtsp.n_cli,
                  g_cfg.out_w, g_cfg.out_h, fps_out, g_cfg.bitrate_kbps,
                  (unsigned long long)g_blit_ok, (unsigned long long)g_blit_fail,
+                 g_blit_ok ? (double)g_blit_time_us / (double)g_blit_ok / 1000.0 : 0.0,
                  (unsigned long long)g_enc.frames_enc, (unsigned long long)g_enc.enc_err,
                  hn, davg, dmax, dp99,
                  (unsigned long long)sq0, (unsigned long long)sq1, rss);
@@ -1448,7 +1479,13 @@ int main(int argc, char **argv) {
     snprintf(g_cfg.ntfy_url, sizeof g_cfg.ntfy_url, "%s",
              cconfig_get(cfg, "ntfy.url", "http://127.0.0.1:8080"));
     g_cfg.mem_limit_mb = (int)cconfig_geti(cfg, "rtsp.mem_limit_mb", 300);
+    snprintf(g_cfg.compositor, sizeof g_cfg.compositor, "%s",
+             cconfig_get(cfg, "rtsp.compositor", "rga"));
+    g_cfg.cpu_compose = (strcmp(g_cfg.compositor, "cpu") == 0);
     if (cfg) cconfig_free(cfg);
+    if (g_cfg.cpu_compose)
+        log_line("WARN: compositor=cpu —— A19 A/B 对照测试模式（生产禁用，"
+                 "CPU 软合成 ~50x 慢，RTSP 将欠帧）");
 
     if (g_cfg.out_w % 2 || g_cfg.out_h % 2 || g_cfg.out_w < 16 || g_cfg.out_h < 16) {
         log_line("FATAL: out %dx%d 非法（须偶数 >=16）", g_cfg.out_w, g_cfg.out_h);
@@ -1559,11 +1596,12 @@ int main(int argc, char **argv) {
         g_comp.slot = (g_comp.slot + 1) % 2;
         {
             int rc = 0;
+            int64_t t0 = now_us();   /* 单帧合成计时（两半区，A19 证据②） */
             pthread_mutex_lock(&r->lock);
             if (r->have) {
                 uint64_t age = (uint64_t)(now_us() - (int64_t)r->last_ok_us);
                 if (age <= (uint64_t)g_cfg.stall_ms * 1000) {
-                    rc = blit_half(slot, 0, r, r->latest);   /* 持锁 blit 当前 latest 槽 */
+                    rc = compose_half(slot, 0, r, r->latest);   /* 持锁 blit 当前 latest 槽 */
                     sq_r = r->seq;
                     ts_r_ns = r->ts_rt_ns;
                 } else {
@@ -1577,7 +1615,7 @@ int main(int argc, char **argv) {
             if (n->have) {
                 uint64_t age = (uint64_t)(now_us() - (int64_t)n->last_ok_us);
                 if (age <= (uint64_t)g_cfg.stall_ms * 1000) {
-                    rc |= blit_half(slot, 1, n, n->latest);
+                    rc |= compose_half(slot, 1, n, n->latest);
                     sq_n = n->seq;
                     ts_n_ns = n->ts_rt_ns;
                 } else {
@@ -1587,6 +1625,7 @@ int main(int argc, char **argv) {
                 nir_lost = 1;
             }
             pthread_mutex_unlock(&n->lock);
+            g_blit_time_us += (uint64_t)(now_us() - t0);
             /* 源状态跳变日志（健康<->丢失各一次；持续期间不刷屏，
              * 持续时长由 cycle60s 的 src_*_seq 冻结体现） */
             if (rgb_lost && !rgb_was_lost)
@@ -1624,6 +1663,21 @@ int main(int argc, char **argv) {
             g_sync_hist_pos = (g_sync_hist_pos + 1) % SYNC_HIST_N;
             if (g_sync_hist_n < SYNC_HIST_N) g_sync_hist_n++;
             pthread_mutex_unlock(&g_sync_lock);
+            /* P9.8 (PRD 16.8/16.9 A28): 连续超差告警。双源健康时
+             * sync_diff 上界由帧率失配决定（RGB 16fps 帧距 62ms + USB
+             * 抖动）；持续超 max_sync_diff_ms 说明两路采集异常——边缘
+             * 告警：连续 >=30 帧(2s)超差打一次 WARN，恢复清零。不触发
+             * 降级（降级仅由 stall_ms 单源丢失驱动，PRD 16.5）。 */
+            if (dms > (uint32_t)g_cfg.max_sync_diff_ms) {
+                if (++g_sync_over_run >= 30) {
+                    log_line("SYNC DIFF over %dms for >=2s (d=%ums) - "
+                             "sources desync (no degradation; stall_ms only)",
+                             g_cfg.max_sync_diff_ms, (unsigned)dms);
+                    g_sync_over_run = 0;
+                }
+            } else if (g_sync_over_run) {
+                g_sync_over_run = 0;
+            }
         }
 
         /* 5) pacing */

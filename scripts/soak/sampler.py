@@ -25,6 +25,7 @@ import time
 
 SOAK = os.environ.get("PETREL_SOAK_DIR", "/tmp/soak")
 B = os.environ.get("PETREL_HOME", "/opt/petrel")
+RTSP_SOCK = "/run/petrel/rtsp.sock"  # P9.6 RTSP stats UDS
 COMMON = B + "/common"
 # REC_DIR / DB 跟随 det_cfg.yaml 的生产布局（/opt/petrel/data/...）。
 # 可用 env 覆盖以匹配现场配置漂移。
@@ -32,7 +33,8 @@ REC_DIR = os.environ.get("PETREL_REC_DIR", B + "/data/recordings")
 DB = os.environ.get("PETREL_QUEUE_DB", B + "/data/state/sync_queue.db")
 SAMPLE_SEC = int(os.environ.get("SOAK_SAMPLE_SEC", "300"))
 INJECT_SEC = int(os.environ.get("SOAK_INJECT_SEC", "7200"))
-COMPONENTS = ["pipe_rgb", "pipe_nir", "det_rgb", "det_nir", "ctrl"]
+COMPONENTS = ["pipe_rgb", "pipe_nir", "det_rgb", "det_nir", "ctrl", "rtsp"]
+SOAK_START_FILE = os.path.join(SOAK, "soak_start.txt")
 
 sys.path.insert(0, COMMON)
 try:
@@ -46,6 +48,35 @@ def log(msg):
     line = "[%s] %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg)
     with open(os.path.join(SOAK, "sampler.log"), "a") as f:
         f.write(line + "\n")
+
+
+def _recv_exact(s_, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = s_.recv(n - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
+def rtsp_stats():
+    """petrel-rtsp stats UDS（5B 头 0x05 + JSON；RTSP_DESIGN §6）"""
+    try:
+        import socket, json as _json
+        s_ = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s_.settimeout(5.0)
+        s_.connect(RTSP_SOCK)
+        s_.sendall(b"\x05\x00\x00\x00\x00")
+        hdr = _recv_exact(s_, 5)
+        if not hdr or hdr[0] != 0x05:
+            return {"error": "bad header"}
+        ln = int.from_bytes(hdr[1:5], "big")
+        body = _recv_exact(s_, ln)
+        s_.close()
+        return _json.loads(body)
+    except Exception as e:
+        return {"error": repr(e)}
 
 
 def uds_stats(cam):
@@ -65,15 +96,49 @@ def uds_stats(cam):
         return {"error": repr(e)}
 
 
+# 生产（systemd）栈回退：无 supervisor 时按 cmdline 精确匹配 PID
+# （P9.8 round 9：sampler 对 systemd 生产栈只读采样）
+PROD_MATCH = {
+    "pipe_rgb": "petrel-pipe --cam rgb",
+    "pipe_nir": "petrel-pipe --cam nir",
+    "det_rgb": "live.py --cam rgb",
+    "det_nir": "live.py --cam nir",
+    "ctrl": "src/ctrl/main.py",
+    "rtsp": "/opt/petrel/bin/petrel-rtsp",
+}
+
+
+def _prod_pid(match):
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % entry, "rb") as f:
+                cmd = f.read().replace(b"\x00", b" ").decode(errors="replace")
+        except Exception:
+            continue
+        if match in cmd:
+            return int(entry)
+    return None
+
+
 def proc_state(name):
     pf = os.path.join(SOAK, "proc_%s.json" % name)
     if not os.path.exists(pf):
-        return {"alive": False, "reason": "no state file"}
-    try:
-        d = json.load(open(pf))
-    except Exception as e:
-        return {"alive": False, "reason": repr(e)}
-    pid = d.get("pid")
+        # 生产栈回退（supervisor 未运行时）
+        m = PROD_MATCH.get(name)
+        if not m:
+            return {"alive": False, "reason": "no state file"}
+        pid = _prod_pid(m)
+        if not pid:
+            return {"alive": False, "reason": "prod: not running"}
+        d = {"pid": pid, "restarts": 0, "source": "systemd"}
+    else:
+        try:
+            d = json.load(open(pf))
+        except Exception as e:
+            return {"alive": False, "reason": repr(e)}
+        pid = d.get("pid")
     alive = bool(pid) and os.path.exists("/proc/%d" % pid)
     rss_kb = 0
     if alive:
@@ -116,6 +181,41 @@ def recs_state():
             elif f.endswith(".mp4"):
                 mp4 += 1
     return {"mp4_final": mp4, "incomplete": inc, "oldest_inc_age": oldest_inc_age}
+
+
+def _soak_start():
+    """soak 起始时间戳（ISO UTC）；文件不存在则初始化为 now。
+    生产栈日志在 journal，按时间窗计数避免历史日志污染。"""
+    try:
+        with open(SOAK_START_FILE) as f:
+            v = f.read().strip()
+            if v:
+                return v
+    except Exception:
+        pass
+    v = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        with open(SOAK_START_FILE, "w") as f:
+            f.write(v)
+    except Exception:
+        pass
+    return v
+
+
+def journal_count(unit, needle):
+    """sudo journalctl -u <unit> --since <soak_start> | grep -c <needle>。
+    生产（systemd）栈的日志计数（P9.8 round 9）；journal 不可用返回 error。"""
+    import subprocess
+    start = _soak_start()
+    cmd = ["sudo", "journalctl", "-u", unit, "--since", start,
+           "--no-pager", "-q", "2>/dev/null"]
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL)
+        out = p.communicate(timeout=15)[0].decode(errors="replace")
+        return sum(1 for ln in out.splitlines() if needle in ln)
+    except Exception as e:
+        return {"error": repr(e)}
 
 
 def count_line(path, needle):
@@ -162,6 +262,7 @@ def sample(seq):
         row["procs_" + name] = proc_state(name)
     row["pipe_rgb_stats"] = uds_stats("rgb")
     row["pipe_nir_stats"] = uds_stats("nir")
+    row["rtsp_stats"] = rtsp_stats()  # P9.6（A27/A28）
     row["queue"] = queue_state()
     row["recs"] = recs_state()
     row["logs"] = {
@@ -179,6 +280,28 @@ def sample(seq):
         "pipe_nir_dead": count_line(SOAK + "/log_pipe_nir.log", "PIPELINE DEAD"),
         "pipe_rgb_memguard": count_line(SOAK + "/log_pipe_rgb.log", "MEM LEAK GUARD"),
         "pipe_nir_memguard": count_line(SOAK + "/log_pipe_nir.log", "MEM LEAK GUARD"),
+        # P9.6（A27/A28/A29）：RTSP 侧健康计数（log 型）
+        "rtsp_blit_fail": count_line(SOAK + "/log_rtsp.log", "compose blit fail"),
+        "rtsp_signal_lost": count_line(SOAK + "/log_rtsp.log", "SIGNAL LOST"),
+        "rtsp_recovered": count_line(SOAK + "/log_rtsp.log", "RECOVERED"),
+        "rtsp_write_fail": count_line(SOAK + "/log_rtsp.log", "WRITE_FAIL"),
+    }
+    # 生产（systemd）栈日志计数（journal 时间窗 = soak 起始 → now）
+    row["journal"] = {
+        "det_rgb_watchdog": journal_count("petrel-detector-rgb", "WATCHDOG"),
+        "det_rgb_traceback": journal_count("petrel-detector-rgb", "Traceback"),
+        "det_nir_watchdog": journal_count("petrel-detector-nir", "WATCHDOG"),
+        "det_nir_traceback": journal_count("petrel-detector-nir", "Traceback"),
+        "ctrl_synced": journal_count("petrel-ctrl", "SYNCED"),
+        "ctrl_traceback": journal_count("petrel-ctrl", "Traceback"),
+        "pipe_rgb_recon": journal_count("petrel-pipe-rgb", "reconnect"),
+        "pipe_nir_recon": journal_count("petrel-pipe-nir", "reconnect"),
+        "pipe_rgb_dead": journal_count("petrel-pipe-rgb", "PIPELINE DEAD"),
+        "pipe_nir_dead": journal_count("petrel-pipe-nir", "PIPELINE DEAD"),
+        "rtsp_blit_fail": journal_count("petrel-rtsp", "compose blit fail"),
+        "rtsp_signal_lost": journal_count("petrel-rtsp", "SIGNAL LOST"),
+        "rtsp_recovered": journal_count("petrel-rtsp", "RECOVERED"),
+        "rtsp_sync_over": journal_count("petrel-rtsp", "SYNC DIFF over"),
     }
     row["disk_free_kb"] = disk_free_kb()
     return row
@@ -197,9 +320,9 @@ def main():
         # compact summary line
         def rss(n):
             return row["procs_" + n].get("rss_kb", 0)
-        log("sample seq=%d rss={rgb_pipe=%d nir_pipe=%d rgb_det=%d nir_det=%d ctrl=%d}"
+        log("sample seq=%d rss={rgb_pipe=%d nir_pipe=%d rgb_det=%d nir_det=%d ctrl=%d rtsp=%d}"
             % (seq, rss("pipe_rgb"), rss("pipe_nir"), rss("det_rgb"),
-               rss("det_nir"), rss("ctrl")))
+               rss("det_nir"), rss("ctrl"), rss("rtsp")))
         now = time.time()
         if now - last_inject >= INJECT_SEC:
             inj = inject_soak_rec()

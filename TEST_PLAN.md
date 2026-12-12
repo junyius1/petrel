@@ -30,7 +30,7 @@ python3 src/ctrl/main.py --selfcheck --config ...  # 依赖/目录/凭据/config
 脚本化（normal 周期 / too_short 删除路径）；排除区用例固化 FP 与真人样本
 （回归保护：默认 zones=[] 时行为与 P4 一致）。
 
-## 3. 各验收项测试方案（A01–A15）
+## 3. 各验收项测试方案（A01–A29）
 
 | # | 项 | 方案 | 判据 |
 |---|---|---|---|
@@ -49,6 +49,20 @@ python3 src/ctrl/main.py --selfcheck --config ...  # 依赖/目录/凭据/config
 | A13 | ntfy 告警 | L2/L3：事件 start/end；手机/订阅端收 | `ntfy SENT` 日志 + 订阅端收到；dedup 生效 |
 | A14 | 故障隔离 | L4：ntfy 不可达 + 人物事件；NAS 不可达 + 录像产生 | 事件/录像/检测周期不受影响；同步失败不删本地（详见 P6） |
 | A15 | 重启恢复 | L4：kill -9 各组件后重启 | pipe 清 stale .incomplete；detector 从 IDLE 重建；ctrl 对账队列续传 |
+| A16 | 双路 24h 连续采集（round 9 长稳） | L3：round 9 soak 纳入 rtsp（supervisor 管进程+日志探测，sampler 采 stats UDS/日志计数），`samples.jsonl` 趋势 | pipe 帧率不衰减；rtsp `fps_actual` 稳态 ≈15；RSS 无持续爬升；无异常退出/重启 |
+| A17 | 上下布局拼接 | L3：RTSP 流抽 1 帧 → 人工目检 + 半区亮度/色彩统计 | 640×960，上半 RGB 彩色、下半 NIR 灰度 |
+| A18 | 检测框保留 | L3：制造 person 事件，RTSP 流抽帧数纯绿像素 + 目检框与画面内容对齐（附加：与同事件录像抽帧对照） | 两路各自保留 YOLO 绿框且与画面对齐（同源 `nv12_bo`，`PRT_REQUEST_OVERLAY` op7） |
+| A19 | RGA 合成实证 | L3：`strace -f` 查 rga 驱动路径（`/dev/dri/renderD128`/rga ioctl）、无 CPU 合成函数调用；`blit_avg`（60s cycle log）；对照组 `rtsp.compositor: cpu` 同跑对比 | strace 见 RGA 路径；DMA→DMA 无全帧 memcpy；`blit_avg < 2ms` 且显著低于 CPU 对照组（耗时差 + 对照组 CPU 高） |
+| A20 | MPP 硬编 | L3：strace/日志证 MPP/VPU 路径；`top -p` 看编码线程 CPU；对照 libx264 软编同参数 10s | VPU 在位；编码 CPU 占用低（<5%/核）；显著低于软编同质量 |
+| A21 | 外部 RTSP 拉流 | L3：host 侧 `ffprobe rtsp://<device>:8554/combined` | H.264 High / 640×960 / ≈15fps，可连续解码 |
+| A22 | 手机 VLC 拉流 | L3（需用户手机）：VLC 打开 rtsp URL 播放 | 流畅播放，无花屏/马赛克（IDR 加入生效） |
+| A23 | 手机 tinyCam 拉流 | L3（需用户手机）：tinyCam 播放 | 同上；多连接并存不互踢 |
+| A24 | 手机悬浮窗/画中画 | L3（需用户手机）：VLC/tinyCam 小窗或 PiP | 小窗持续播放不黑屏 |
+| A25 | 断连重连 | L3：多客户端并发拉流（含手机，如有）→ 断开 → 重连 | 视频恢复播放，服务端不重启；server 不崩；断连不影响其它客户端 |
+| A26 | RTSP 进程故障隔离 | L4：`kill -9 petrel-rtsp` | pipe/detector/ctrl/ntfy 全不受影响；systemd 2s 内自动拉起恢复推流 |
+| A27 | 24h 长稳（含 RTSP） | L3：round 9 soak（≥24h，同 A16），monitor RSS/fd/sync_diff/编码 stall/客户端断连 | 各进程 RSS 趋势平直、fd 数稳定、无服务异常退出、帧同步时间差无发散；mem_limit 未触发 |
+| A28 | 帧同步 | L3：stats UDS `sync_diff` 分布（avg/p99）+ 触发降级路径观察 | 双源健康时 `sync_diff` avg/p99 达 PRD 目标（p99 ≤ 50ms）；降级半屏不卡死 |
+| A29 | 单路故障 | L4：stop `petrel-pipe-rgb`（等价拔摄像头，UDS 不可达）~30s → start 恢复 | RTSP 流不中断（该半屏黑 + `SIGNAL LOST` 角标降级）；恢复后自动还原；检测/录像链路按 §10 行为不受影响 |
 
 ## 4. 故障注入方法（L4，可重复、非破坏）
 

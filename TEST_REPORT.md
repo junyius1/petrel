@@ -1,4 +1,4 @@
-# TEST_REPORT — Petrel NVR V1 验收测试报告（A01–A15）
+# TEST_REPORT — Petrel NVR V1 验收测试报告（A01–A29）
 
 **设备**：Firefly RK3399Pro AIO（192.168.31.208，Ubuntu 18.04.5，4.4.194，
 aarch64），RK1808 NPU（PCIe，RKNN 1.7.5/drv 1.7.3）。
@@ -25,10 +25,43 @@ INSTALL.md）。**所有 L2/L3/L4 结果均在真实硬件上取得**（PRD §12
 | A13 | ntfy 告警 | ✅ PASS | P5/P6（event_start/end 真实投递到 ntfy.sh；dedup 生效） |
 | A14 | 故障隔离 | ✅ PASS | P6（ntfy 不可达/NAS 不可达下采集检测录像全不受影响） |
 | A15 | 重启恢复 | ✅ PASS | P5（kill -9 各组件重启：清 stale / IDLE 重建 / 队列对账续传） |
+| A16 | 双路持续采集（RTSP 并发） | ⏳ 进行中 | round 9 soak 24h（与 A27 同源；`docs/P9.8_RTSP_ACCEPTANCE.md` §A16/A27） |
+| A17 | 合成布局 | ✅ PASS | P9.8（loopback 8s 76 帧 0 错；上 RGB 下 NIR 无撕裂） |
+| A18 | 检测框保留 | ✅ PASS | P9.8（SET_BOXES 注入→RTSP 帧绿像素 7056–8212≈边框周长 7200；同源 nv12_bo） |
+| A19 | RGA 合成实证 | ✅ PASS | P9.8（/proc/fd: /dev/rga+12×/dev/dri/card0；blit_avg 1.53ms<2ms；CPU 对照 15.41ms/40% CPU 差 10×/3×） |
+| A20 | MPP 编码实证 | ✅ PASS | P9.8（journal MPP_ENC_SET_RC_CFG + /dev/vpu_service fd；全进程 12.5%≈3%/核；libx264 对照 869%≈8.7 核，差 30×） |
+| A21 | RTSP 可访问 | ✅ PASS | P9.8（host ffprobe：H.264 High 640×960@15；loopback 76 帧 0 解码错误） |
+| A22 | VLC Android | ⏳ 需用户手机 | P9.8 §A22–A24（URL ready，待 S10+ 在场） |
+| A23 | tinyCam | ⏳ 需用户手机 | 同上 |
+| A24 | 悬浮窗 | ⏳ 需用户手机 | 同上 |
+| A25 | 断连重连 | ✅ PASS | P9.8（双客户端并发，kill C1 后 C2 192 帧 0 错误；CONNECT/TEARDOWN 日志；服务端不重启） |
+| A26 | 隔离性 | ✅ PASS | P9.8（kill -9 → systemd 2s 内拉起，其余 6 服务全 active，出流恢复） |
+| A27 | 24h 长稳（含 RTSP） | ⏳ 进行中 | round 9 soak 24h（RSS 9.5→13.5MB 起步平直，blit/encode 0 错起步；`samples.jsonl` 回填） |
+| A28 | 帧同步 | ⚠️ PARTIAL | P9.8（avg 22–34ms 达标；p99 76–102ms 超 PRD 50ms 目标=RGB 16fps 帧距 62ms 结构性上界；已补连续超差告警，待用户决策） |
+| A29 | 单路故障 | ✅ PASS | P9.8（stop pipe-rgb 30s：流不断、rgb_seq 冻结+consec_fail 累加+边缘日志；恢复自动还原） |
 
-**V1 验收标准（PRD §12）全部通过。**
+**V1 验收标准（PRD §12）全部通过；V1.1 RTSP（PRD §16.9）12/14 项 PASS、
+A28 PARTIAL（详见 P9.8）、A16/A27 soak 进行中、A22–A24 待用户手机。**
 
 ---
+
+## 0b. V1.1 RTSP 推流（P9.6 实现 / P9.7 部署 / P9.8 验收）
+
+- **实现**（P9.6，`src/rtsp/petrel-rtsp.c` ~1700 行 C99）：双路 UDS 拉
+  `PRT_REQUEST_OVERLAY`（op7，绘框后 nv12_bo 同源）→ RGA 上下拼 640×960
+  NV12（DMA→DMA）→ MPP H.264 硬编（High/CABAC CBR 2000k 15fps GOP30，
+  E1 import 零拷贝）→ 自实现 RTSP server（TCP interleaved、多客户端、
+  新客自下一 IDR 加入）；stats UDS `/run/petrel/rtsp.sock`；单源掉
+  →半屏黑+`SIGNAL LOST` 角标降级（边缘触发日志）。
+- **部署**（P9.7）：`systemd petrel-rtsp.service`（Restart=always，
+  ExecStartPre 建 /run/petrel）；`deploy.sh`/config/CONFIGURATION/
+  ARCHITECTURE 已同步；6+1 服务全 active。
+- **验收**（P9.8）：14 项中 A17–A21/A25/A26/A29 PASS（实测证据见
+  `docs/P9.8_RTSP_ACCEPTANCE.md`）；A28 PARTIAL（avg 达标、p99 超
+  PRD 50ms 目标为 RGB 16fps 帧距结构性上界，已补连续超差告警，待
+  用户决策）；A16/A27 round 9 soak 进行中；A22–A24 待用户 S10+ 手机。
+- 硬件实证（A19/A20，PRD 要求"最终能播不构成通过依据"）：RGA blit
+  1.53ms（CPU 对照 15.41ms）；MPP VPU 编码（libx264 对照 CPU 差 30×）。
 
 ## 1. 分项证据摘要
 
@@ -134,4 +167,5 @@ INSTALL.md）。**所有 L2/L3/L4 结果均在真实硬件上取得**（PRD §12
 - 构建与部署：`INSTALL.md`；一键部署脚本 `deploy/deploy.sh`（通过 `sh -n`，未真机执行）。
 - 自检：`TEST_PLAN.md` §2 三条命令。
 - 各阶段完整日志摘录与踩坑：`docs/P1_ACCEPTANCE.md` … `docs/P6_ACCEPTANCE.md`。
+- V1.1 RTSP 设计与验收：`docs/RTSP_DESIGN.md` + `docs/RTSP_PROBE_RESULTS.md` + `docs/P9.8_RTSP_ACCEPTANCE.md`。
 - 硬件事实与四轮实测：`HARDWARE_COMPATIBILITY.md`。
