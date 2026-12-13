@@ -198,6 +198,8 @@ struct enc {
     uint64_t frames_enc;
     uint64_t enc_err;
     int64_t last_pkt_us;
+    int64_t last_idr_us;    /* 最近一个 IDR 的时刻（join 兜底/无 IDR 告警） */
+    volatile int idr_req;   /* 1 = 下一次编码前 MPP_ENC_SET_IDR_FRAME（主循环消费） */
     /* 最新 AU（单槽 latest）：编码线程写、RTSP 线程读；AU 内含 NALU
      * 私有拷贝（不指向 MPP pkt[3] 旋转缓冲），持锁整体发布后，读侧拷走
      * 即与下一轮编码解耦 */
@@ -218,6 +220,9 @@ struct rtsp_cli {
     int fd;
     int playing;
     int join_idr;
+    int64_t play_us;        /* PLAY 时刻（join 3s/6s 兜底计时） */
+    int idr_req_sent;       /* join 兜底：已发 MPP_ENC_SET_IDR_FRAME 一次 */
+    int force_sps;          /* join 兜底：强制加入时前置 SPS/PPS（非 IDR 起播） */
     char session[16];
     uint16_t seq;
     char reqbuf[8192];
@@ -630,6 +635,17 @@ static int enc_init(void) {
     return 0;
 }
 
+/* 请求编码器下一帧输出 IDR。置 idr_req 标志，由主循环在 enc_one 内执行
+ * MPP_ENC_SET_IDR_FRAME（与 encode_put_frame/get_packet 同线程串行，避免
+ * MPP 控制面/数据面并发竞态）。用于修复 GOP IDR 状态损坏——NPU AUTO
+ * REBOOT 后实测编码器只出 P 帧、不再出 IDR；此命令是独立于 GOP 计数器的
+ * 旁路，可强制下一帧 intra。幂等：多请求无害（最多让下一帧 intra）。 */
+static void request_idr(const char *why) {
+    if (!g_enc.idr_req)
+        log_line("IDR requested (%s)", why);
+    g_enc.idr_req = 1;
+}
+
 static void extract_sps_pps(const uint8_t *p, size_t len) {
     size_t off = 0;
     while (off + 4 <= len) {
@@ -664,6 +680,15 @@ static void extract_sps_pps(const uint8_t *p, size_t len) {
 /* 编码 slot 内容一帧（成熟模式：一次 put + 恰好一次 get）。
  * 0 = 拿到码流包（NALU 解析入 latest AU）；1 = 无包（排队）；-1 错误 */
 static int enc_one(int slot, uint64_t seq_rgb, uint64_t seq_nir) {
+    /* 消费 IDR 请求（rtsp/monitor 线程置位）：下一帧强制 intra。在主循环
+     * 线程执行 control，与 encode_put_frame/get_packet 同线程串行。 */
+    if (g_enc.idr_req) {
+        g_enc.idr_req = 0;
+        MPP_RET r = g_enc.mpi->control(g_enc.ctx, MPP_ENC_SET_IDR_FRAME, NULL);
+        if (r != MPP_OK)
+            log_line("MPP_ENC_SET_IDR_FRAME 0x%x (forced-IDR req dropped)",
+                     (unsigned)r);
+    }
     mpp_frame_set_buffer(g_enc.frame, g_enc.in_buf[slot]);
     mpp_frame_set_pts(g_enc.frame, g_enc.n);
     mpp_frame_set_eos(g_enc.frame, 0);
@@ -735,6 +760,7 @@ static int enc_one(int slot, uint64_t seq_rgb, uint64_t seq_nir) {
                 pthread_mutex_lock(&g_enc.lock);
                 g_enc.latest = a;
                 g_enc.have_au = 1;
+                if (a.is_idr) g_enc.last_idr_us = now_us();
                 pthread_mutex_unlock(&g_enc.lock);
                 g_enc.frames_enc++;
                 g_enc.last_pkt_us = now_us();
@@ -949,6 +975,9 @@ static int rtsp_handle_request(struct rtsp_cli *c) {
     } else if (strcmp(method, "PLAY") == 0) {
         c->playing = 1;
         c->join_idr = 1;
+        c->play_us = now_us();
+        c->idr_req_sent = 0;
+        c->force_sps = 0;
         c->seq = 0;
         logc(c, "PLAY -> 200 (join at next IDR)");
         rtsp_respond(c->fd, 200, "OK", c->session[0] ? c->session : NULL, NULL,
@@ -1053,10 +1082,11 @@ static int rtp_nalu(int fd, uint8_t *wbuf, uint16_t *seq, uint32_t ts, int mark,
 
 /* 发一个 AU 给客户端；IDR 前置 SPS/PPS（mid-join 恢复） */
 static int au_send(struct rtsp_cli *c, const struct au *a, uint32_t ts) {
-    if (a->is_idr && g_enc.sps_len && g_enc.pps_len) {
+    if ((a->is_idr || c->force_sps) && g_enc.sps_len && g_enc.pps_len) {
         if (rtp_nalu(c->fd, c->wbuf, &c->seq, ts, 0, g_enc.sps, g_enc.sps_len) < 0) return -1;
         if (rtp_nalu(c->fd, c->wbuf, &c->seq, ts, 0, g_enc.pps, g_enc.pps_len) < 0) return -1;
     }
+    c->force_sps = 0;   /* 强制加入的 SPS/PPS 已前置（仅非 IDR 起播首帧需要） */
     int n_slices = 0;
     for (int i = 0; i < a->n; i++)
         if (a->nal[i].type != 7 && a->nal[i].type != 8) n_slices++;
@@ -1155,8 +1185,34 @@ static void *rtsp_thread(void *arg) {
                     if (!c->playing) continue;
                     if (c->blocked_until && now < c->blocked_until) continue;
                     if (c->join_idr) {
-                        if (!a.is_idr) continue;
-                        c->join_idr = 0;
+                        /* P9.8（A27，2026-12-13 NPU AUTO REBOOT 后）：编码器
+                         * GOP IDR 状态损坏时只出 P 帧不出 IDR，join_idr 客户端
+                         * 无限等 IDR → 0 字节饿死（PLAY 200 正常、strace 0
+                         * sendto、所有新客户端 0 字节）。三级兜底：
+                         *   <3s         正常等下一 IDR；
+                         *   3s 无 IDR   请求编码器下一帧强制 IDR（MPP_ENC_SET_
+                         *               IDR_FRAME 旁路损坏的 GOP 计数器），
+                         *               客户端下一轮拿到 IDR 干净加入；
+                         *   6s 仍无 IDR VPU IDR 旁路也可能失效，强制加入当前
+                         *               非 IDR 帧 + 前置 SPS/PPS（起播花 1-2
+                         *               帧，下一 IDR 后自愈）。 */
+                        int64_t waited = now - c->play_us;
+                        if (a.is_idr) {
+                            c->join_idr = 0;
+                        } else if (waited > 6000000) {
+                            logc(c, "join timeout 6s (no IDR) - force join "
+                                   "non-IDR + SPS/PPS");
+                            c->join_idr = 0;
+                            c->force_sps = 1;
+                        } else {
+                            if (waited > 3000000 && !c->idr_req_sent) {
+                                logc(c, "join timeout 3s (no IDR) - request "
+                                       "MPP forced IDR");
+                                request_idr("join 3s client waiting for IDR");
+                                c->idr_req_sent = 1;
+                            }
+                            continue;   /* 继续等 IDR；不发非 IDR（防 fall-through） */
+                        }
                     }
                     if (au_send(c, &a, g_rtsp.rtp_ts) < 0) {
                         c->blocked_until = now + 500000;   /* 按客户端背压 */
@@ -1293,6 +1349,53 @@ static void *monitor_thread(void *arg) {
                 g_pipeline_dead = 1;
                 g_running = 0;
                 break;
+            }
+        }
+        /* P9.8（A27）：编码器无 IDR 告警 + 强制 IDR。有编码输出但 10s 无
+         * IDR = GOP/IDR 机制失效（VPU/MPP 异常，NPU AUTO REBOOT 后实测）；
+         * 请求一次强制 IDR 尝试恢复（下一帧 intra），新客户端靠 3s/6s join
+         * 兜底。边缘告警：恢复出 IDR 后重新计数。 */
+        {
+            /* 无 IDR 三级升级自愈（NPU AUTO REBOOT 后 VPU GOP 卡死实测：
+             * 每个新 MPP 上下文只出 warmup 1 个 IDR，此后恒 P 帧；
+             * MPP_ENC_SET_IDR_FRAME 亦不被 VPU 执行 → 逐级升级）。
+             * 恢复出 IDR 后 stage 清零。 */
+            static int no_idr_stage = 0;
+            int64_t idr_age_ms = 0;
+            pthread_mutex_lock(&g_enc.lock);
+            if (g_enc.last_idr_us > 0)
+                idr_age_ms = (now_us() - g_enc.last_idr_us) / 1000;
+            pthread_mutex_unlock(&g_enc.lock);
+            if (g_enc.frames_enc > 100 && idr_age_ms > 10000) {
+                if (no_idr_stage == 0) {
+                    log_line("ENC NO IDR: last_idr_age=%lld ms (encoder GOP "
+                             "broken? VPU/MPP) - L1: request forced IDR",
+                             (long long)idr_age_ms);
+                    ntfy_notify("encoder not emitting IDR (clients degraded)");
+                    request_idr("no-IDR 10s watchdog L1");
+                    no_idr_stage = 1;
+                } else if (no_idr_stage == 1 && idr_age_ms > 25000) {
+                    /* L2 仅告警：MPP_ENC_SET_CFG 运行时重配已实测
+                     * free():invalid pointer 崩溃（MPP 2020 库与
+                     * rk_vcodec 驱动不兼容），不可用。 */
+                    log_line("ENC NO IDR L2: %lld ms, forced-IDR ineffective "
+                             "(driver rejects: dmesg unknown vpu ioctl) - "
+                             "VPU state needs full power cycle to clear",
+                             (long long)idr_age_ms);
+                    no_idr_stage = 2;
+                } else if (no_idr_stage == 2 && idr_age_ms > 60000) {
+                    log_line("ENC NO IDR L3: %lld ms, forced-IDR also ineffective "
+                             "- VPU stuck (driver built-in, no soft reset path); "
+                             "full power cycle (power off/on) required",
+                             (long long)idr_age_ms);
+                    ntfy_notify("VPU encoder stuck (no IDR), power cycle may be required");
+                    no_idr_stage = 3;
+                }
+            } else {
+                if (no_idr_stage >= 2)
+                    log_line("ENC IDR RECOVERED after no-IDR escalation "
+                             "(age=%lld ms)", (long long)idr_age_ms);
+                no_idr_stage = 0;
             }
         }
         /* P9.8（A27，2026-12-13 事故）：media 停摆自愈。
@@ -1435,6 +1538,11 @@ static void *stats_uds_thread(void *arg) {
             pthread_mutex_lock(&g_src[1].lock);
             sq1 = g_src[1].seq; ff1 = g_src[1].consec_fail;
             pthread_mutex_unlock(&g_src[1].lock);
+            int64_t lidr_age_ms = 0;
+            pthread_mutex_lock(&g_enc.lock);
+            if (g_enc.last_idr_us > 0)
+                lidr_age_ms = (now_us() - g_enc.last_idr_us) / 1000;
+            pthread_mutex_unlock(&g_enc.lock);
             char payload[1024];
             int plen = snprintf(payload, sizeof payload,
                 "{\"ok\":true,\"service\":\"petrel-rtsp\","
@@ -1445,7 +1553,7 @@ static void *stats_uds_thread(void *arg) {
                 "\"encode_ok\":%llu,\"encode_err\":%llu,"
                 "\"src_rgb_seq\":%llu,\"src_nir_seq\":%llu,"
                 "\"src_rgb_consec_fail\":%llu,\"src_nir_consec_fail\":%llu,"
-                "\"rss_kb\":%ld,\"pipeline_dead\":%s}",
+                "\"rss_kb\":%ld,\"last_idr_age_ms\":%lld,\"pipeline_dead\":%s}",
                 g_rtsp.n_cli, n_playing,
                 g_cfg.out_w, g_cfg.out_h, g_cfg.fps, fps_out,
                 (unsigned long long)g_compose_n,
@@ -1453,7 +1561,7 @@ static void *stats_uds_thread(void *arg) {
                 (unsigned long long)g_enc.frames_enc, (unsigned long long)g_enc.enc_err,
                 (unsigned long long)sq0, (unsigned long long)sq1,
                 (unsigned long long)ff0, (unsigned long long)ff1,
-                rss, g_pipeline_dead ? "true" : "false");
+                rss, (long long)lidr_age_ms, g_pipeline_dead ? "true" : "false");
             uint8_t out[5 + 1024];
             out[0] = PRT_STATS;
             out[1] = (plen >> 24) & 0xff; out[2] = (plen >> 16) & 0xff;
