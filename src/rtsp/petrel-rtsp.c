@@ -1295,6 +1295,37 @@ static void *monitor_thread(void *arg) {
                 break;
             }
         }
+        /* P9.8（A27，2026-12-13 事故）：media 停摆自愈。
+         * 重启后的进程曾出现：编码/合成正常（encode_ok 递增、RSS 爬升）
+         * 但 RTSP 发送路径停摆（strace 0 sendto，客户端 0 字节，
+         * 控制面 CONNECT/PLAY 仍 200）。检测：有 playing 客户端且
+         * total_sent 30s 零增长 -> 判定发送侧停摆，自退由 systemd
+         * 拉起（客户端自下一 IDR 重新加入）。 */
+        {
+            static uint64_t last_sent = 0;
+            static int64_t stagnant_since_us = 0;
+            int np = 0;
+            for (int i = 0; i < g_rtsp.n_cli; i++)
+                if (g_rtsp.cli[i].playing) np++;
+            uint64_t ts = g_rtsp.total_sent;
+            if (np > 0) {
+                if (ts != last_sent) { last_sent = ts; stagnant_since_us = 0; }
+                else if (stagnant_since_us == 0) {
+                    stagnant_since_us = now_us();
+                } else if (now_us() - stagnant_since_us > 30 * 1000000) {
+                    log_line("MEDIA STALL: %d playing client(s), total_sent=%llu "
+                             "unchanged for 30s -> exiting(1) for systemd restart",
+                             np, (unsigned long long)ts);
+                    ntfy_notify("media send stall (clients starving), restarting");
+                    g_pipeline_dead = 1;
+                    g_running = 0;
+                    break;
+                }
+            } else {
+                last_sent = ts;
+                stagnant_since_us = 0;
+            }
+        }
         /* RSS 水位（MPP 1.4.0 每帧泄漏 ~256B，自退重启回收） */
         long rss = self_rss_kb();
         if (rss > (long)g_cfg.mem_limit_mb * 1024) {
