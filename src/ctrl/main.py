@@ -47,6 +47,11 @@ SQ_UPLOADING = "UPLOADING"
 SQ_VERIFYING = "VERIFYING"
 SQ_SYNCED = "SYNCED"
 SQ_RETRY = "RETRY"
+# P9.8（长稳事故 2026-12-13）终态：本地丢失且远端缺失的僵尸任务。
+# 旧逻辑把这类任务永远留在 RETRY(next_retry_at=0)：take_next 恒取最小 id，
+# 每 5s 吃掉唯一任务槽（attempts 8783 实证），饿死后 397 条真实 PENDING
+# 三天零消化。LOST 不进任何活动状态查询（take_next/pending_count/stuck）。
+SQ_LOST = "LOST"
 _ACTIVE = (SQ_PENDING, SQ_UPLOADING, SQ_VERIFYING, SQ_RETRY)
 
 # ---------------------------------------------------------------- 默认值
@@ -326,8 +331,30 @@ class SyncService(object):
         """跑一个任务；返回 True=有进展（SYNCED/进入退避）。"""
         if t["state"] in (SQ_PENDING, SQ_RETRY):
             if not os.path.exists(t["local_path"]):
-                self.q.set_state(t["id"], SQ_RETRY,
-                                 error="local file missing")
+                # P9.8（长稳事故 2026-12-13，A16 期间发现）：本地丢失对账。
+                # 远端终稿已验证 -> 补 SYNCED（数据未丢，铁律仍满足：只在对
+                # 远端验证后收敛）；否则终态 LOST（本地+远端皆失 = 数据已
+                # 丢失，重试无意义，不再占任务槽），并 ntfy 人工知晓。
+                # 旧实现无条件 RETRY(next_retry_at=0)：本地丢失+远端缺失的
+                # 僵尸任务（id=400，attempts=8783 实证）每 5s 抢占
+                # take_next 唯一槽位，其后 397 条 PENDING 三天零上传。
+                if self.nas_ok:
+                    st, _ = self.smb.stat(t["remote_path"])
+                    if st and st[0] == t["size"]:
+                        self.log("本地缺失但远端已验证 -> 补 SYNCED %s"
+                                 % t["remote_path"])
+                        self._cleanup_live_mirror(t)
+                        self.q.set_state(t["id"], SQ_SYNCED,
+                                         error="local missing; remote verified")
+                        return True
+                self.log("TASK LOST: 本地缺失且远端缺失 -> 终态 %s (%s)"
+                         % (t["local_path"].rsplit("/", 1)[-1],
+                            t["remote_path"]))
+                self.ntfy.system_silent(
+                    "sync_task_lost",
+                    "同步任务丢失（本地+远端皆无）: %s" % t["remote_path"])
+                self.q.set_state(t["id"], SQ_LOST,
+                                 error="local+remote missing")
                 return True
             # 重算本地 sha（防文件被改动/损坏）
             try:
