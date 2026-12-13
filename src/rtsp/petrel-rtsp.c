@@ -1066,13 +1066,20 @@ static int il_write(int fd, const uint8_t *pkt, int len) {
     memcpy(buf + 4, pkt, (size_t)len);
     int total = len + 4;
     const uint8_t *bp = buf;
-    int64_t spin_until = now_us() + 20000;
+    /* P9.8（A23，2026-12-13）：写入耐心 20ms→2s + EAGAIN 小睡重试。
+     * 弱 WiFi 客户端（手机 RTT ~400ms 实测）TCP 窗口排空要 ~1 RTT，
+     * 原 20ms 必满 → 每 AU 写失败 → 500ms 阻塞循环 → 手机收不到完整
+     * 帧、超时重连（tinyCam 实测 8 连 8 败，服务端 324× WRITE_FAIL）。
+     * 2s 耐心（≈5×最坏 RTT）下慢客户端可排空缓冲；2s 仍满 = 客户端
+     * 真断了，照旧 WRITE_FAIL。EAGAIN 时 usleep(5ms) 而非忙等。 */
+    int64_t il_deadline = now_us() + 2000000;
     while (total > 0) {
         int w = (int)write(fd, bp, (size_t)total);
         if (w < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (now_us() > spin_until) return -1;
+                if (now_us() > il_deadline) return -1;
+                usleep(5000);
                 continue;
             }
             return -1;
@@ -1185,6 +1192,9 @@ static void *rtsp_thread(void *arg) {
                 c->fd = cfd;
                 int np = 1;
                 setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &np, sizeof np);
+                /* P9.8（A23）：弱 WiFi 客户端突发吸收——加大发送缓冲。 */
+                int sndbuf = 262144;
+                setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
                 int fl = fcntl(cfd, F_GETFL, 0);
                 fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
                 logc(c, "CONNECT");
