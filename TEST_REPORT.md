@@ -41,7 +41,9 @@ INSTALL.md）。**所有 L2/L3/L4 结果均在真实硬件上取得**（PRD §12
 | A29 | 单路故障 | ✅ PASS | P9.8（stop pipe-rgb 30s：流不断、rgb_seq 冻结+consec_fail 累加+边缘日志；恢复自动还原） |
 
 **V1 验收标准（PRD §12）全部通过；V1.1 RTSP（PRD §16.9）12/14 项 PASS、
-A28 PARTIAL（详见 P9.8）、A16/A27 soak 进行中、A22–A24 待用户手机。**
+A28 PARTIAL（详见 P9.8）、A16/A27 soak 进行中（12-13 NPU AUTO REBOOT
+中断一轮 + VPU 无 IDR 卡死事故，根因已定位、兜底已部署）、A22–A24 待
+用户手机。**
 
 ---
 
@@ -62,6 +64,15 @@ A28 PARTIAL（详见 P9.8）、A16/A27 soak 进行中、A22–A24 待用户手�
   用户决策）；A16/A27 round 9 soak 进行中；A22–A24 待用户 S10+ 手机。
 - 硬件实证（A19/A20，PRD 要求"最终能播不构成通过依据"）：RGA blit
   1.53ms（CPU 对照 15.41ms）；MPP VPU 编码（libx264 对照 CPU 差 30×）。
+- **2026-12-13 VPU 无 IDR 事故**（A27 前置发现，根因已定位）：NPU AUTO
+  REBOOT 后 VPU 编码器停在只出 P 帧不出 IDR 的损坏状态（设备级，跨进程
+  重启与软 reboot 均存活；`MPP_ENC_SET_IDR_FRAME` 被驱动拒绝
+  [dmesg unknown ioctl]，`MPP_ENC_SET_CFG` 运行时重配 [free(): invalid
+  pointer] 崩溃），新 RTSP 客户端无限等 IDR → 0 字节。已部署 join 三级
+  兜底（3s 强制 IDR 请求 / 6s 非 IDR+SPS/PPS 强加入）+ 无 IDR 三级升级
+  告警 + stats `last_idr_age_ms`（66ea900，已部署 1533aeea）：客户端不再
+  0 字节饿死但 VPU 未恢复前画面不可解码；唯一可靠恢复=整机断电重启。
+  详见 `docs/P9.8_RTSP_ACCEPTANCE.md` §VPU 无 IDR 根因分析。
 
 ## 1. 分项证据摘要
 
