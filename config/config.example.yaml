@@ -162,7 +162,15 @@ rtsp:
   out_width: 640                   # 合成输出宽（须偶数 >=16；V1.1 定案 640）
   out_height: 960                  # 合成输出高（= 2*src_h，1:1 拼接无缩放）
   bitrate_kbps: 2000               # H.264 CBR 目标码率（High/100 4.0 CABAC trans8x8）
-  gop: 30                          # IDR 间隔（帧）；客户端 join 时等下一个 IDR
+  gop: 1                           # IDR 间隔（帧）。**生产必须 1**（P9.8 A27
+                                   # 事故）：单 VPU 多 MPP 上下文并发时 rtsp
+                                   # 上下文的 type-5 IDR 被饿死（MPP 1.4.0
+                                   # 用户态与内核 rk_vcodec 版本不匹配），
+                                   # gop>1 时客户端永远 join 不进去（0 字节）。
+                                   # gop=1 时 VPU 每帧出 I-slice（type-1），
+                                   # 客户端等下一个关键帧（≤66ms）即可干净
+                                   # 起播。代价：CBR 2000kbps 全 intra 画质
+                                   # 略低于 gop30。驱动/MPP 版本修复后可回 30。
   max_sync_diff_ms: 100            # 两路帧最大配对时间差（监控 sync_diff 阈值）
   stall_ms: 3000                   # 单路 stale 判定：超过则半屏降级（黑+overlay）
   max_clients: 4                   # 并发 RTSP 客户端上限（tinyCam 可能开 2 连接）

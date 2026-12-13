@@ -136,7 +136,10 @@ rtsp:
   out_width: 640           # 合成输出宽（须偶数 >=16；V1.1 定案 640）
   out_height: 960          # 合成输出高（=2*src_h，1:1 原生拼接，无缩放）
   bitrate_kbps: 2000       # H.264 CBR（High/100 4.0，CABAC+trans8x8）
-  gop: 30                  # IDR 间隔；客户端中途接入等下一个 IDR 起播
+  gop: 1                   # IDR 间隔。**生产必须 1**（A27 事故）：VPU 并发
+                           # 竞争下 gop>1 的 type-5 IDR 被饿死，客户端 join
+                           # 不进去；gop=1 每帧 I-slice，客户端等关键帧
+                           # ≤66ms 起播。详见 P9.8 §VPU 根因分析
   max_sync_diff_ms: 100    # 两路帧最大配对差（监控 sync_diff 统计阈值）
   stall_ms: 3000           # 单路 stale 判定 → 半屏黑 + SIGNAL LOST 叠加
   max_clients: 4           # 并发客户端上限（tinyCam 可能开 2 连接）
