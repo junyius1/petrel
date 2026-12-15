@@ -31,3 +31,7 @@ node_modules/
 
 # 沙箱辅助文件
 .gitconfig-sandbox
+
+# 固件大二进制（.7z/.img 不入库，勘察结论见 docs/FIRMWARE_AIO_U2004_R240_INSPECTION.md）
+firmwares/*.7z
+firmwares/*.img
