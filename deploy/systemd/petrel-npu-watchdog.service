@@ -1,0 +1,17 @@
+[Unit]
+Description=Petrel NVR - NPU hang chip-level watchdog (re-flashes RK1808 before full reboot)
+After=network.target local-fs.target npu-S11.service petrel-pipe-rgb.service
+Wants=npu-S11.service
+
+[Service]
+Type=simple
+User=firefly
+Group=firefly
+ExecStart=/usr/bin/python3 /opt/petrel/src/npu/npu_watchdog.py
+Restart=always
+RestartSec=5
+# 需要 sudo: pkill proxy / 重跑 npu-init / reboot
+PermissionsStartOnly=false
+
+[Install]
+WantedBy=multi-user.target

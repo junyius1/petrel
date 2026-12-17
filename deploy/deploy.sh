@@ -67,7 +67,7 @@ srun() {
 
 # ---------------------------------------------------------------- 停止/卸载
 if [ "$ACTION" = "stop" ]; then
-  for u in petrel-ctrl petrel-detector-nir petrel-detector-rgb petrel-pipe-nir petrel-pipe-rgb petrel-ntfy petrel-rtsp; do
+  for u in petrel-ctrl petrel-detector-nir petrel-detector-rgb petrel-pipe-nir petrel-pipe-rgb petrel-ntfy petrel-rtsp petrel-npu-watchdog; do
     run "systemctl disable --now $u 2>/dev/null || true"
   done
   echo "已停止并禁用全部 petrel 服务（数据保留在 $INSTALL/data）"
@@ -93,7 +93,7 @@ echo "    前置 OK"
 
 # ---------------------------------------------------------------- [2] 目录
 echo "==> [2/6] 创建部署目录"
-run "mkdir -p $INSTALL/bin $INSTALL/src/common $INSTALL/src/detector $INSTALL/src/ctrl \
+  run "mkdir -p $INSTALL/bin $INSTALL/src/common $INSTALL/src/detector $INSTALL/src/ctrl $INSTALL/src/npu \
        $INSTALL/common $INSTALL/config $INSTALL/models $INSTALL/lib \
        $INSTALL/data/recordings $INSTALL/data/state $INSTALL/data/logs"
 run "chown -R firefly:firefly $INSTALL && chmod 755 $INSTALL"
@@ -102,7 +102,7 @@ run "chown -R firefly:firefly $INSTALL && chmod 755 $INSTALL"
 echo "==> [3/6] 安装源码与配置"
 # 打包源码（相对 ROOT）：common/ src/detector/ src/ctrl/ config/ deploy/systemd/
 # 以及已构建二进制（若存在）
-TAR_ITEMS="common src/detector src/ctrl src/pipe src/rtsp config deploy/systemd"
+TAR_ITEMS="common src/detector src/ctrl src/npu src/pipe src/rtsp config deploy/systemd"
 [ -f "$ROOT/src/rtsp/petrel-rtsp" ] && TAR_ITEMS="$TAR_ITEMS src/rtsp/petrel-rtsp"
 [ -f "$ROOT/src/pipe/petrel-pipe" ] && TAR_ITEMS="$TAR_ITEMS src/pipe/petrel-pipe"
 ( cd "$ROOT" && tar czf "$TARBALL" $TAR_ITEMS )
@@ -118,6 +118,7 @@ run "S=/tmp/petrel-deploy-src
     cp -r $S/common      $INSTALL/common
     cp -r $S/src/detector $INSTALL/src/detector
     cp -r $S/src/ctrl     $INSTALL/src/ctrl
+    [ -d $S/src/npu ] && cp -r $S/src/npu $INSTALL/src/npu
     cp -r $S/config/config.example.yaml $INSTALL/config/config.example.yaml
     [ -f $INSTALL/config/config.local.yaml ] || cp $S/config/config.example.yaml $INSTALL/config/config.local.yaml
     if [ -f $S/src/pipe/petrel-pipe ]; then cp $S/src/pipe/petrel-pipe $INSTALL/bin/petrel-pipe; chmod +x $INSTALL/bin/petrel-pipe; fi
@@ -182,7 +183,7 @@ fi
 run "id ntfy >/dev/null 2>&1 || $SUDO useradd -r -s /usr/sbin/nologin -d /var/lib/ntfy -m ntfy"
 
 # systemd 单元
-for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp petrel-npu-watchdog; do
   if [ "$LOCAL" -eq 1 ]; then
     cp "/tmp/petrel-deploy-src/deploy/systemd/$u.service" "/etc/systemd/system/$u.service"
   else
@@ -190,13 +191,13 @@ for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-
   fi
 done
 run "systemctl daemon-reload"
-for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp petrel-npu-watchdog; do
   run "systemctl enable $u"
 done
 # /run/petrel（tmpfs）由 pipe main.c / ctrl smb_sync 以 firefly 身份自建（P9：
 # 单位不带 RuntimeDirectory，避免 systemd 在 stop 时清目录殃及在跑的 socket）
 run "mkdir -p /run/petrel 2>/dev/null || true"
-for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp petrel-npu-watchdog; do
   run "systemctl restart $u"
 done
 sleep 3
