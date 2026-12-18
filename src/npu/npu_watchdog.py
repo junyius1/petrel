@@ -72,6 +72,8 @@ class State(object):
     """可变状态（避免函数内 global）。"""
     verify_script = VERIFY_SCRIPT
     fail_file = FAIL_FILE
+    quarantined = False
+    quarantine_next = 0
 
 
 def log(msg):
@@ -181,6 +183,44 @@ def recover(st):
     return verify(st)
 
 
+def find_2207():
+    """所有 2207 (RK1808) USB 设备的 sysfs 名（任意总线；总线号跨 boot 会变）。"""
+    out = []
+    try:
+        devs = os.listdir("/sys/bus/usb/devices")
+    except Exception:
+        return out
+    for dev in devs:
+        try:
+            if open("/sys/bus/usb/devices/%s/idVendor" % dev).read().strip() == "2207":
+                out.append(dev)
+        except Exception:
+            pass
+    return out
+
+
+def quarantine_2207(st):
+    """切掉 NPU 的 USB 回退口（EMI 风暴源，2026-12-17 22:59 SoC 冻结根因）。
+    数据面走 PCIe，切断后推理不受影响（23:29 实证：unbind 后 init 6.6s /
+    infer 13ms / detector 正常检出）。返回 (unbound, verify_ok)。"""
+    devs = find_2207()
+    for dev in devs:
+        try:
+            # unbind 需 root（sysfs 0400 写权限）；firefly 有免密 sudo
+            rc, _ = run(["sudo", "-n", "tee", "/sys/bus/usb/drivers/usb/unbind"], timeout=20)
+            # run() 不支持 stdin -> 改用 sh -c 管道
+            rc2, out = run(["sh", "-c", "echo %s | sudo -n tee /sys/bus/usb/drivers/usb/unbind >/dev/null 2>&1" % dev], timeout=20)
+            if rc2 == 0 and dev not in find_2207():
+                log("quarantine: unbound %s" % dev)
+            else:
+                log("quarantine: unbind %s rc=%s still_present=%s" % (dev, rc2, dev in find_2207()))
+        except Exception as e:
+            log("quarantine: unbind %s failed: %r" % (dev, e))
+    time.sleep(3)
+    ok, tail = verify(st)
+    return len(devs), ok
+
+
 def main():
     st = State()
     provision(st)
@@ -189,6 +229,18 @@ def main():
     while True:
         try:
             if uptime() < GRACE_SEC:
+                time.sleep(CHECK_SEC)
+                continue
+            if not st.quarantined:
+                # boot 宽限后：验证 NPU 健康 -> 切 USB 回退口（防 EMI 冻结）。
+                # 若切断后验证失败（NPU 实际依赖 USB）则保留 USB，300s 后重试。
+                n, ok = quarantine_2207(st)
+                if ok:
+                    st.quarantined = True
+                    log("quarantine ON: %d usb dev(s) unbound, PCIe verified" % n)
+                else:
+                    st.quarantine_next = time.time() + 300
+                    log("quarantine SKIP (verify FAIL after unbind); retry in 300s")
                 time.sleep(CHECK_SEC)
                 continue
             now = time.time()
@@ -218,6 +270,11 @@ def main():
             log("fresh hang + verify FAIL (%s) -> chip-level recover" % tail[:60])
             ok2, tail2 = recover(st)
             if ok2:
+                # 芯片经 GPIO 电源循环重新上电后 USB 会重新枚举 -> 再次隔离
+                if find_2207():
+                    nq, okq = quarantine_2207(st)
+                    st.quarantined = okq
+                    log("re-quarantine after recover: %d dev, verify_ok=%s" % (nq, okq))
                 log("recover SUCCESS: NPU verified again (%s); detector expected to self-heal" % tail2[:60])
                 write_fails(st, [])
                 time.sleep(300)   # 恢复后 5 分钟静默观察

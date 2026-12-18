@@ -396,9 +396,14 @@ def _boot_uptime_sec():
 # 状态（r2 关键修正：原先宽限期内仍写 state，宽限期一过"幽灵时间戳"
 # 直接跨阈值触发 AUTO REBOOT，实测 300s 时第 5/6 分钟触发二次 reboot）。
 # 宽限期内 init_hang 只记日志不写 state，systemd 重试直至 NPU 就绪。
-# 取 600s：正常 boot（2-5min）完全覆盖；超过 600s 仍 init hang 的极端
-# 场景（NPU 半坏）按真实故障处理，P8.8 计数重启是正确行为。
-BOOT_GRACE_SEC = 600
+# 2026-12-18 夜实证后 600s -> 1500s：AIO-RK3399ProC/20.04 上 NPU 栈 boot 后
+# 就绪时间波动大——好的 boot ~2min，坏的 boot 10-25min（RK1808 USB 反复
+# 重枚举/EMI，板级电源事件）。600s 宽限期一过，init_hang 开始计数，
+# NPU 没就绪就攒满 3 次 -> P8.8 整机 AUTO REBOOT，形成 ~11min/轮重启
+# 死循环（2026-12-18 23:59:41-00:00:56 journal 实锤 count 1/3->4/3）。
+# 1500s 覆盖坏 boot 恢复上限（15min+，P9.2 实证）；超过 25min 仍挂死
+# 的 NPU 半坏场景按真实故障处理，P8.8 计数重启仍是兜底（行为保留）。
+BOOT_GRACE_SEC = 1500
 
 
 def _npu_hang_maybe_reboot(cam, reason, state_path, threshold, window_sec,
