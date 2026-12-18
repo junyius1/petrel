@@ -273,6 +273,47 @@ V1.2 起（2026-12-18 用户定案）：事件录像（像素变动触发）**�
 
 未完成封装的录像文件不得被同步线程读取。
 
+### 6.2.1 本地保留策略（V1.3，2026-12-19 用户定案）
+
+**背景**：本地盘仅 12GB。2026-12-19 实证：NAS 断联 2 天 → 录像堆积
+10.4GB → 盘满 100% → ffmpeg 写管道静默断写（事件录像停在最后一帧，
+detector 无感知）+ journal 截断 + ntfy 500。本地盘必须是"有界缓存"，
+**任何情况下不得写满**。
+
+**设计（待实现，`petrel-ctrl` 侧，挂 `tick()` 主循环）**：
+
+1. **两级水位**（配置 `recording.capacity`，沿用现有段）：
+   - `prune_high_gb`（默认 9）：本地录像目录占用超过 → 启动修剪；
+   - `prune_floor_free_gb`（默认 2）：修剪至剩余空间 >= 此值即停。
+   - 与现有 `warn_free_mb`（low_storage 告警阈值，2048）关系：
+     修剪目标（floor 2GB）必须高于告警阈值，保证告警与修剪不抖动互搏。
+2. **可删候选（铁律，复用 `protect_unsynced: true` 语义）**：
+   - 只删 `sync_tasks` 中 state = **SYNCED**（已 SHA-256 校验 + NAS 侧
+     存在性确认）的本地文件；
+   - 永不删：`.incomplete`（进行中）、PENDING/RETRY/FAILED 状态文件、
+     0 字节文件（走既有 EMPTY 清理路径）。
+   - 删除顺序：**最老优先**（文件 mtime），删一个核销一个队列行。
+3. **候选耗尽仍低于 floor** → 升级为 `storage_critical` ntfy 告警
+   （区别于 `low_storage` 的静默低优先级：此告警 priority=high，
+   因为再写满会破坏进行中的录像）。同时停止修剪重试（每分钟检查一次
+   是否产生新 SYNCED 候选）。
+4. **日志与通知**：每次修剪记录 `pruned N files, freed X MB
+   (remaining Y GB, floor Z GB)`；修剪动作本身发 `local_pruned`
+   静默通知（dedup 1h，防止刷屏）。
+5. **实现约束**：
+   - 修剪只发生在 `petrel-ctrl` 进程（唯一持有队列 DB 写权限），
+     detector/pipe 不参与删文件；
+   - 删除用 `os.remove` 单文件粒度，禁止 `rm -rf` 目录级操作；
+   - 删除前 `stat` 二次确认路径仍是目标文件（防 TOCTOU：文件被
+     重新入队的极小窗口）；
+   - NAS 断联期间修剪照常工作（SYNCED 候选是本地 DB 状态，不依赖
+     NAS 在线）——这正是"NAS 断联 N 天"场景的兜底：已传完的先清，
+     未传完的排队。
+
+**验收判据**：注入 200 个假 SYNCED 候选 + 3 个 PENDING 候选，
+占满 high 水位 → 修剪只删 SYNCED 至 floor，PENDING 文件字节不动；
+候选耗尽场景触发 `storage_critical` 而非静默失败。
+
 ## 6.3 后台同步任务
 
 实现独立的后台 NAS 同步服务。
