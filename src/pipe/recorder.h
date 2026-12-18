@@ -26,6 +26,13 @@
 #define PETREL_RECORDER_H
 
 #include <pthread.h>
+#include <stddef.h>
+
+/* V1.3 预缓冲包槽上限：30fps x ~17s（远超 5s 目标；真实保留时长由
+ * pb_target 字节上限决定，槽数只是结构上限）。槽是栈上固定数组
+ * （recorder_t 为 main 的栈变量）：3 数组 x 8B x 512 ≈ 12KB/路，安全。
+ * 包数据独立 malloc（仅有效包占用），驱逐时逐包 free。 */
+#define PB_MAX_PKTS 512
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
@@ -40,6 +47,31 @@ typedef struct {
     uint64_t bytes_raw;        /* 写入 pipe 的总字节（含 SPS/PPS） */
     time_t   start_unix;
     int      fps;
+    /* V1.3 事件预缓冲（2026-12-18）：事件前 N 秒 H.264 编码包 RAM 环形缓冲。
+     * 不重编码、不存原始 NV12；start_rec 时从环内**最老的 IDR** 起 flush
+     * （Annex-B NAL 扫描 type 5）—— 取"最老"而非"最新"IDR 是为了最大化
+     * 事件前预卷（up to N 秒），真正"不丢事件开头"；若只要 1 个 GOP 预卷
+     * 改成取最新 IDR 即可（一行）。录像起点恒 = 关键帧。
+     * 正确性要点（实现见 recorder.c pb_*）：
+     *   - 全部环操作持 r->lock（与 UDS 线程 start/stop 的数据一致性）；
+     *   - 只按整包写入/整包丢弃（pb_rec 记包边界），绝不在包中间截断；
+     *   - flush 序列 = SPS/PPS（enc_hdr 补写）+ 自最老 IDR 起的连续编码包
+     *     （DTS 单调，ffmpeg -framerate 按包序号重建时间基，frag 时间基
+     *     自 0 起，与无预缓冲行为一致）；
+     *   - 环为空 / 无 IDR（编码器刚起、GOP 未满一个）-> 不 flush，
+     *     与旧行为完全一致（向后兼容）；
+     *   - frag MP4：empty_moov 在流头（start_rec 现有行为），
+     *     frag_keyframe 首 moof 对齐 flush 的第一帧 = IDR。 */
+    /* 预缓冲包数组：固定槽位环，每包独立 malloc 副本（避免字节环回绕
+     * 簿记）。实际数据量由 pb_target（字节上限）约束，驱逐时逐包 free。 */
+    uint8_t  *pb_pkts[PB_MAX_PKTS];  /* 每包数据（malloc）；NULL = 空槽 */
+    size_t    pb_pkt_len[PB_MAX_PKTS];
+    uint8_t   pb_pkt_idr[PB_MAX_PKTS];
+    int       pb_head;               /* 最老包槽下标（回绕于 PB_MAX_PKTS） */
+    int       pb_count;              /* 有效包数 */
+    size_t    pb_bytes;              /* 当前有效字节 */
+    size_t    pb_target;             /* 字节上限 ≈ prebuffer_sec * bps_max/8 */
+    int       pb_enabled;
     /* P9.6a（2026-12-11）：保护 active/pipe_w/ffmpeg_pid/mp4_path。
      * 并发方：主线程（feed 回调 recorder_feed、SIGTERM 收尾 recorder_stop）
      * 与 UDS 服务线程（START/STOP_REC）。stop 内含最多 5s waitpid——
@@ -57,6 +89,14 @@ void recorder_unlock(recorder_t *r);
 /* 扫描清理上次未正常收尾的录像（detail 输出记录）。 */
 int  recorder_cleanup_incomplete(const char *root, const char *cam,
                                  char *detail, size_t detail_sz);
+
+/* V1.3 预缓冲初始化：target_bytes = 0 禁用；>= 4096 启用（约 N 秒，
+ * N 由调用方按码率折算，见 main.c）。必须在任何 recorder_feed 前调用。 */
+void recorder_prebuffer_init(recorder_t *r, size_t target_bytes);
+
+/* start_rec 内部调用（已持锁 + active + SPS/PPS 已写）：flush 环内自最老
+ * IDR 起的包到流。返回 flush 包数（0 = 未 flush，与旧行为一致）。 */
+int  recorder_prebuffer_flush(recorder_t *r);
 
 /* 启动录像。event_id 缺省 "rec"；fps = 编码帧率（-framerate，时间基）；
  * hdr/hdr_sz = SPS/PPS（MPP 首帧已发过、录像未开始时被丢弃，必须补写到流头）。

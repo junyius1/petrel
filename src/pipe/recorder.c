@@ -18,11 +18,123 @@
 void recorder_reset(recorder_t *r) {
     memset(r, 0, sizeof *r);
     r->pipe_w = -1;
+    r->pb_enabled = 0;
     if (pthread_mutex_init(&r->lock, NULL) != 0) {
         /* 锁初始化失败 = 无法安全并发；记 broken 让 feed/stop 直接失败，
          * 单线程语义仍可用（start 会因 broken 检查被拒——见 start 实现）。 */
         r->broken = 1;
     }
+}
+
+/* V1.3 事件预缓冲（2026-12-18）：事件前 N 秒 H.264 编码包 RAM 环形缓冲。
+ * 不重编码、不存原始 NV12。target_bytes = prebuffer_sec * bps_max/8，
+ * 主线程 recorder_feed 持续写入最近 N 秒编码包；start_rec 时从**最老 IDR**
+ * 起 flush（录像起点 = 关键帧，事件开头不丢画面；取最老 = 最大预卷，
+ * 若只要 1 个 GOP 预卷改 flush 为"找最新 IDR"即可）。
+ * 正确性要点（逐条对应实现）：
+ *   - 数据一致性：全部环操作持 r->lock（主线程 feed 写入 vs UDS 线程
+ *     start_rec flush 天然串行，无撕裂读）；
+ *   - IDR/SPS-PPS 关联：flush 序列 = SPS/PPS（start_rec 现有 enc_hdr
+ *     补写）+ 自最老 IDR 起的连续编码包；IDR 由 Annex-B NAL 扫描判定
+ *     （type 5）。MPP 若把参数集内嵌首 IDR，与显式补写重复 —— ffmpeg
+ *     容忍参数集重声明（最坏 = 流头多一份同内容 SPS/PPS）；
+ *   - PTS/DTS 连续：flush 后实时包按编码顺序续接（DTS 单调）；ffmpeg
+ *     -framerate 按包序号重建时间基，每个 frag 文件独立起 0，与无预
+ *     缓冲行为一致；
+ *   - frag MP4 结构：empty_moov 在流头（现有行为），frag_keyframe 首
+ *     moof 对齐 flush 第一帧 = IDR；
+ *   - 向后兼容：环空 / 无 IDR（编码器刚起、GOP 未满一个）-> 不 flush。
+ * 内存：固定槽位数组（栈上 ~120KB/路，2 路 <256KB）+ 每包独立 malloc
+ * 副本（仅有效包占用，字节量受 target 约束）。分配失败静默禁用。 */
+void recorder_prebuffer_init(recorder_t *r, size_t target_bytes) {
+    if (!r) return;
+    /* 先清旧（重入安全） */
+    for (int i = 0; i < PB_MAX_PKTS; i++) {
+        if (r->pb_pkts[i]) { free(r->pb_pkts[i]); r->pb_pkts[i] = NULL; }
+    }
+    r->pb_head = 0; r->pb_count = 0; r->pb_bytes = 0;
+    r->pb_target = target_bytes;
+    r->pb_enabled = (target_bytes >= 4096) ? 1 : 0;
+}
+
+/* 前向声明（定义见下；recorder_prebuffer_flush 需先引用） */
+static int recorder_feed_all(recorder_t *r, const uint8_t *data, size_t len);
+
+/* Annex-B NAL 扫描：包内是否存在 IDR slice（NAL type 5）。
+ * 误报（slice 数据里偶然出现 00 00 01 + type5 字节）最坏 = 预卷起点
+ * 偏晚几帧，仍落在合法 NAL 边界内 -> 安全方向。 */
+static int nal_has_idr(const uint8_t *d, size_t n) {
+    size_t i = 0;
+    while (i + 4 <= n) {
+        if (d[i] == 0 && d[i+1] == 0 && d[i+2] == 1) {
+            if ((d[i+3] & 0x1f) == 5) return 1;
+            i += 3;                    /* 跳到 NAL header 后继续扫 */
+        } else {
+            i++;
+        }
+    }
+    return 0;
+}
+
+/* 追加一个编码包（**调用者已持 r->lock**）。整包存、整包驱逐，
+ * 绝不在包中间截断（H.264 包不可拆）。字节超 target 时从最老端驱逐。 */
+static void pb_append(recorder_t *r, const uint8_t *data, size_t len) {
+    if (!r->pb_enabled || !data || len == 0) return;
+    int guard = PB_MAX_PKTS + 2;
+    while (r->pb_count > 0 && guard-- > 0 &&
+           (r->pb_count >= PB_MAX_PKTS || r->pb_bytes + len > r->pb_target)) {
+        int h = r->pb_head;
+        free(r->pb_pkts[h]);
+        r->pb_pkts[h] = NULL;
+        r->pb_bytes -= r->pb_pkt_len[h];
+        r->pb_head = (r->pb_head + 1) % PB_MAX_PKTS;
+        r->pb_count--;
+    }
+    if (r->pb_count >= PB_MAX_PKTS || r->pb_bytes + len > r->pb_target)
+        return;   /* 单包超 target（异常大帧）：丢弃本包 */
+    int slot = (r->pb_head + r->pb_count) % PB_MAX_PKTS;
+    uint8_t *buf = (uint8_t *)malloc(len);
+    if (!buf) { r->pb_enabled = 0; return; }   /* OOM：静默禁用预缓冲 */
+    memcpy(buf, data, len);
+    r->pb_pkts[slot] = buf;
+    r->pb_pkt_len[slot] = len;
+    r->pb_pkt_idr[slot] = (uint8_t)nal_has_idr(data, len);
+    r->pb_count++;
+    r->pb_bytes += len;
+}
+
+/* 清空环并 free 所有包（flush 后）。**调用者已持锁**。 */
+static void pb_clear(recorder_t *r) {
+    for (int i = 0; i < PB_MAX_PKTS; i++) {
+        if (r->pb_pkts[i]) { free(r->pb_pkts[i]); r->pb_pkts[i] = NULL; }
+    }
+    r->pb_head = 0; r->pb_count = 0; r->pb_bytes = 0;
+}
+
+/* start_rec 内调用（**已持锁 + active + SPS/PPS 已写**）：从环内**最老
+ * IDR** 起把预缓冲包 flush 到 ffmpeg pipe。无 IDR / 环空 -> 不 flush
+ *（向后兼容）。flush 后清环（避免下次 start 复用陈旧数据）。
+ * 返回 flush 的包数（0 = 未 flush）。 */
+int recorder_prebuffer_flush(recorder_t *r) {
+    if (!r || !r->pb_enabled || r->pb_count == 0) return 0;
+    int start = -1;
+    for (int i = 0; i < r->pb_count; i++) {
+        int slot = (r->pb_head + i) % PB_MAX_PKTS;
+        if (r->pb_pkt_idr[slot]) { start = i; break; }
+    }
+    if (start < 0) { pb_clear(r); return 0; }   /* 无 IDR：不 flush，清环 */
+    int n = 0;
+    for (int i = start; i < r->pb_count; i++) {
+        int slot = (r->pb_head + i) % PB_MAX_PKTS;
+        if (recorder_feed_all(r, r->pb_pkts[slot], r->pb_pkt_len[slot]) != 0) {
+            r->broken = 1;
+            pb_clear(r);
+            return n;
+        }
+        n++;
+    }
+    pb_clear(r);
+    return n;
 }
 
 void recorder_lock(recorder_t *r)   { if (r) pthread_mutex_lock(&r->lock); }
@@ -187,6 +299,15 @@ int recorder_start(recorder_t *r, const char *root, const char *cam,
             return -1;
         }
     }
+    /* V1.3 事件预缓冲 flush：SPS/PPS 之后、实时包续接之前，把环内自最老
+     * IDR 起的编码包写入流（录像起点 = 关键帧 + 事件前 ~N 秒预卷）。
+     * 环空/无 IDR 时 flush=0 包，行为与旧版完全一致。flush 期间主线程
+     * feed 阻塞在 r->lock 上（UDS 线程持锁）= 串行，实时包不会插进
+     * flush 序列中间（时序一致性）。 */
+    int pb_n = recorder_prebuffer_flush(r);
+    if (pb_n > 0)
+        fprintf(stderr, "%s: prebuffer flushed %d pkts (event pre-roll)\n",
+                APP, pb_n);
 
     /* 写 pid 文件（崩溃恢复用：重启后按它判断残留 ffmpeg 是否活体） */
     char pidf[760];
@@ -226,12 +347,14 @@ static int recorder_feed_all(recorder_t *r, const uint8_t *data, size_t len) {
 void recorder_feed(recorder_t *r, const uint8_t *data, size_t len) {
     if (!r || !data || !len) return;
     pthread_mutex_lock(&r->lock);
-    if (!r->active || r->broken) {
-        pthread_mutex_unlock(&r->lock);
-        return;
+    /* V1.3：恒把编码包追入预缓冲环（无论是否在录像）—— 环 = "最近 N 秒"。
+     * 预缓冲核心：事件前的包先攒在 RAM，start_rec 时再 flush。与 pipe
+     * 写入解耦：active=0 / broken 时环仍保持最新，供下次 start_rec 取用。 */
+    if (r->pb_enabled) pb_append(r, data, len);
+    if (r->active && !r->broken) {
+        if (recorder_feed_all(r, data, len) != 0)
+            r->broken = 1;
     }
-    if (recorder_feed_all(r, data, len) != 0)
-        r->broken = 1;
     pthread_mutex_unlock(&r->lock);
 }
 

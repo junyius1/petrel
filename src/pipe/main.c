@@ -323,6 +323,18 @@ int main(int argc, char **argv) {
     /* --- hwpipe（全硬件管线）+ recorder --- */
     hwpipe_t *pipe = NULL;
     recorder_t rec; recorder_reset(&rec);
+    /* V1.3 事件预缓冲：最近 N 秒编码包 RAM 环（默认 5s；0 禁用）。
+     * 容量 = 目标码率 x 1.25（bps_max 余量）x N 秒。start_rec 时从环内
+     * 最老 IDR 起 flush，录像含事件前 ~N 秒（recorder_prebuffer_init
+     * 见 recorder.h 头注）。 */
+    {
+        long pb_sec = cconfig_geti(cfg, "recording.prebuffer_sec", 5);
+        size_t pb_bytes = (size_t)((unsigned long)bitrate_kbps * 125 *
+                                   (pb_sec > 0 ? pb_sec : 0)) / 8u;
+        recorder_prebuffer_init(&rec, pb_bytes);
+        log_line(cam, "recorder prebuffer: %ld%s",
+                 pb_sec, pb_bytes ? "" : " (disabled)");
+    }
     struct sink_ctx sc = { &cap, NULL, &rec, 0 };
     if (!no_pipeline) {
         uint64_t yuv = 0;

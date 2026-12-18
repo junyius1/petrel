@@ -122,6 +122,11 @@ detector:
 recording:
   dir: /opt/petrel/data/recordings      # <cam>/<YYYY-MM-DD>/<cam>_<eventid>_<startUTC>.mp4
   finalize_timeout_sec: 5               # stop 后等待 moov 落盘/正式名
+  prebuffer_sec: 5                      # V1.3 事件预缓冲：pipe 侧 RAM 环保留最近
+                                        # N 秒 H.264 编码包；start_rec 时从环内最老
+                                        # IDR 起 flush，录像含事件前 ~N 秒（起点 =
+                                        # 关键帧）。0 = 禁用（旧行为）。RAM 占用
+                                        # ≈ bitrate x N x 1.25 / 8（2Mbps x 5s ≈ 1.3MB/路）
   capacity:
     warn_free_mb: 2048                  # 低空间告警阈值
     protect_unsynced: true              # 未 SYNCED 文件永不被清理
@@ -153,6 +158,12 @@ motion:
                                         # 变化被吸收 -> A07b 误触发抑制）
   downsample: 1                         # 灰度下采样倍数（1=640x480 原分辨率；
                                         # 2 -> 320x240 省 CPU，比例语义不变）
+  confirm_frames: 2                     # V1.3 连续帧确认（噪声抑制）：IDLE 下需
+                                        # 连续 N 帧 ratio>=trigger 才启动录像；
+                                        # 单帧尖峰（传感器噪声/闪光）不触发。
+                                        # 延迟 = (N-1) 个检测间隔（250ms 下 1 帧
+                                        # = +250ms），由 recording.prebuffer_sec
+                                        # 预卷吸收。1 = 旧行为（不确认）。
 
 # NAS 连接参数（ip/smb_share/smb_path/smb_username/smb_password）在
 # credentials.local.yaml 的 nas 段（600 权限，不入库，PRD §14.13）；

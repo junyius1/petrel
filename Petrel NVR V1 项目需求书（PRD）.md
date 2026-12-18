@@ -193,6 +193,23 @@ V1 只检测：
 
 ## 4.3 录像文件
 
+**V1.3（2026-12-18 用户定案）：事件预缓冲 + 连续帧确认**
+
+1. **预缓冲（`recording.prebuffer_sec`，默认 5，0=禁用）**：pipe 侧以 RAM 环形
+   缓冲持续保留最近 N 秒的 H.264 编码包（不重编码、不存原始 NV12，RAM 占用
+   ≈ 码率×N×1.25/8，2Mbps×5s ≈ 1.3MB/路）。`start_rec` 时从环内**最老 IDR**
+   起 flush（录像起点 = 关键帧 + 事件前 ~N 秒预卷），随后实时编码包续接。
+   正确性约束（实现于 `src/pipe/recorder.c`，见其头注）：
+   - flush 序列 = SPS/PPS（`enc_hdr` 补写）+ 自最老 IDR 起的连续编码包；
+   - 预缓冲环的写入（feed 线程）与 flush（UDS 线程 start_rec）同持
+     recorder 锁串行，无撕裂读；整包存/整包驱逐，不拆包；
+   - PTS/DTS：flush 后实时包按编码顺序续接，ffmpeg `-framerate` 按包序号
+     重建时间基；frag MP4 的 empty_moov 在流头、首 moof 对齐 IDR；
+   - 环空 / 无 IDR（编码器刚起）→ 不 flush，行为与旧版一致（向后兼容）。
+2. **连续帧确认（`motion.confirm_frames`，默认 2）**：IDLE 下需连续 N 帧
+   `ratio>=trigger` 才进入 RECORDING，抑制单帧尖峰（传感器噪声/闪光）误触发。
+   确认延迟 = (N-1) 个检测间隔（250ms 间隔下默认 +250ms），由预缓冲完全吸收。
+
 每个录像文件至少包含：
 
 - 摄像头标识（RGB / NIR）。

@@ -313,7 +313,7 @@ class MotionEventState(object):
     再次 >= trigger 则重置计时。"""
 
     def __init__(self, trigger, end_thresh, no_motion_s, min_event_s,
-                 now_fn, log, cam):
+                 now_fn, log, cam, confirm_n=1):
         self.trigger = float(trigger)
         self.end_thresh = float(end_thresh)
         self.timeout = float(no_motion_s)
@@ -321,6 +321,13 @@ class MotionEventState(object):
         self.now = now_fn
         self.log = log
         self.cam = cam
+        # V1.3 连续帧确认（噪声抑制）：IDLE 下需连续 confirm_n 帧 ratio>=trigger
+        # 才进入 RECORDING（单帧尖峰=传感器噪声/闪光不触发）。confirm_n=1
+        # = 旧行为（向后兼容）。确认延迟 = (confirm_n-1) 个检测间隔（默认
+        # 250ms 下 1 帧 = +250ms），事件前预卷（recording.prebuffer_sec）
+        # 完全吸收该延迟。已在 RECORDING 后不受此限（见 on_motion）。
+        self.confirm_n = max(1, int(confirm_n))
+        self._confirm = 0
         self.state = ST_IDLE
         self.last_motion = None
         self.rec_start = None
@@ -336,40 +343,50 @@ class MotionEventState(object):
         actions = []
         if ratio >= self.trigger:
             if self.state == ST_IDLE:
-                self.state = ST_RECORDING
-                self.rec_start = now
-                self.last_motion = now
-                eid = self._event_id(now)
-                self.log("MOTION EVENT START %s (ratio=%.1f%% >= "
-                         "trigger=%.1f%%, no_motion_timeout=%.0fs)"
-                         % (eid, ratio * 100, self.trigger * 100,
-                            self.timeout))
-                actions.append(("start_rec", eid))
+                # V1.3 连续帧确认：累计连续 >= trigger 的帧数，满 confirm_n
+                # 才启动（单帧尖峰不触发）。
+                self._confirm += 1
+                if self._confirm >= self.confirm_n:
+                    self.state = ST_RECORDING
+                    self.rec_start = now
+                    self.last_motion = now
+                    eid = self._event_id(now)
+                    self.log("MOTION EVENT START %s (ratio=%.1f%% >= "
+                             "trigger=%.1f%%, confirm=%d/%d, "
+                             "no_motion_timeout=%.0fs)"
+                             % (eid, ratio * 100, self.trigger * 100,
+                                self._confirm, self.confirm_n, self.timeout))
+                    actions.append(("start_rec", eid))
             else:
                 if self.state == ST_WAITING:
                     self.log("MOTION EVENT RESUME (ratio=%.1f%% >= trigger, "
                              "timer reset)" % (ratio * 100,))
                 self.state = ST_RECORDING
                 self.last_motion = now
-        elif ratio < self.end_thresh:
-            if self.state == ST_RECORDING:
-                self.state = ST_WAITING
-                self.log("low motion (ratio=%.1f%% < end=%.1f%%) -> "
-                         "WAITING_FOR_CLEAR (keep recording %.0fs)"
-                         % (ratio * 100, self.end_thresh * 100,
-                            self.timeout))
-            elif self.state == ST_WAITING:
-                idle = now - self.last_motion
-                if idle >= self.timeout:
-                    dur = now - self.rec_start
-                    reason = "clear" if dur >= self.min_event else "too_short"
-                    self.log("MOTION EVENT END reason=%s (idle=%.1fs, "
-                             "dur=%.1fs, last_ratio=%.1f%%)"
-                             % (reason, idle, dur, ratio * 100))
-                    actions.append(("stop_rec", reason))
-                    self.state = ST_IDLE
-                    self.last_motion = None
-                    self.rec_start = None
+        else:
+            # ratio < trigger（含中间区 [end, trigger)）：IDLE 下确认计数
+            # 归零（连续语义被打破）。
+            if self.state == ST_IDLE:
+                self._confirm = 0
+            if ratio < self.end_thresh:
+                if self.state == ST_RECORDING:
+                    self.state = ST_WAITING
+                    self.log("low motion (ratio=%.1f%% < end=%.1f%%) -> "
+                             "WAITING_FOR_CLEAR (keep recording %.0fs)"
+                             % (ratio * 100, self.end_thresh * 100,
+                                self.timeout))
+                elif self.state == ST_WAITING:
+                    idle = now - self.last_motion
+                    if idle >= self.timeout:
+                        dur = now - self.rec_start
+                        reason = "clear" if dur >= self.min_event else "too_short"
+                        self.log("MOTION EVENT END reason=%s (idle=%.1fs, "
+                                 "dur=%.1fs, last_ratio=%.1f%%)"
+                                 % (reason, idle, dur, ratio * 100))
+                        actions.append(("stop_rec", reason))
+                        self.state = ST_IDLE
+                        self.last_motion = None
+                        self.rec_start = None
         return actions
 
 
@@ -774,6 +791,9 @@ def run_live(cam, cfg_path, stop_evt, log):
     diff_thr = float(msec.get("diff_threshold", 12))
     m_alpha = float(msec.get("bg_alpha", 0.05))
     m_ds = int(msec.get("downsample", 1))
+    # V1.3 连续帧确认（噪声抑制）：默认 2 帧（= 2 个检测间隔 ~500ms），
+    # 单帧尖峰（传感器噪声/闪光）不再触发录像；=1 恢复旧行为。
+    confirm_n = int(msec.get("confirm_frames", 2))
     no_motion_s = float(esec.get("no_motion_timeout_sec",
                                  esec.get("no_person_timeout_sec", 15)))
     min_event_s = float(esec.get("min_event_sec", 3))
@@ -795,10 +815,11 @@ def run_live(cam, cfg_path, stop_evt, log):
 
     log("detector live starting cam=%s model=%s conf=%.2f filter=%s "
         "interval=%dms | motion-trigger: trigger=%.1f%% end=%.1f%% "
-        "diff>=%d alpha=%.2f ds=%d no_motion_timeout=%.0fs min_event=%.0fs"
-        " | person-alert: no_alert_timeout=%.0fs"
+        "diff>=%d alpha=%.2f ds=%d confirm=%d no_motion_timeout=%.0fs "
+        "min_event=%.0fs | person-alert: no_alert_timeout=%.0fs"
         % (cam, model, conf, bspec, interval_ms, trig * 100, end_thr * 100,
-           int(diff_thr), m_alpha, m_ds, no_motion_s, min_event_s, no_alert_s))
+           int(diff_thr), m_alpha, m_ds, confirm_n, no_motion_s, min_event_s,
+           no_alert_s))
 
     rpath = (dsec.get("npu") or {}).get("rpath") or "/usr/lib"
     # P8.8: NPU hang -> 自动 reboot（阈值/窗口，默认 3 次 / 300s）
@@ -855,8 +876,9 @@ def run_live(cam, cfg_path, stop_evt, log):
         os._exit(1)
     det = det_box["det"]
     # V1.2：录像 = 像素变动事件状态机；人员告警 = 独立状态机（不再驱动录像）
+    # V1.3：confirm_n 连续帧确认（motion.confirm_frames，默认 2）
     sm = MotionEventState(trig, end_thr, no_motion_s, min_event_s,
-                          time.time, log, cam)
+                          time.time, log, cam, confirm_n=confirm_n)
     alert_sm = PersonAlertState(no_alert_s, time.time, log, cam)
     motion = MotionDetector(diff_thr, m_alpha, m_ds, log)
     client = PipeClient(cam, timeout=5.0)
@@ -1090,6 +1112,7 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
     diff_thr = float(msec.get("diff_threshold", 12))
     m_alpha = float(msec.get("bg_alpha", 0.05))
     m_ds = int(msec.get("downsample", 1))
+    confirm_n = int(msec.get("confirm_frames", 2))
     no_motion_s = float(esec.get("no_motion_timeout_sec",
                                  esec.get("no_person_timeout_sec", 15)))
     min_event_s = float(esec.get("min_event_sec", 3))
@@ -1105,7 +1128,7 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
                    onnx_threads=dsec.get("onnx_intra_op_threads"))
     clk = VirtualClock(step_s)
     sm = MotionEventState(trig, end_thr, no_motion_s, min_event_s,
-                          clk, log, cam)
+                          clk, log, cam, confirm_n=confirm_n)
     alert_sm = PersonAlertState(no_alert_s, clk, log, cam)
     motion = MotionDetector(diff_thr, m_alpha, m_ds, log)
     client = PipeClient(cam, timeout=5.0)
@@ -1348,6 +1371,44 @@ def selftest():
     print("  [6b] motion state machine cycle: %s -> %s"
           % ([a for a, _ in events_m], "PASS" if t6b else "FAIL"))
     ok = ok and t6b
+
+    # 6b2) V1.3 连续帧确认（confirm_n=2）：单帧尖峰不触发；低 ratio 中断
+    #      计数归零；连续 2 帧 >= trigger 才 start。噪声帧(0.03,
+    #      在 [end,trigger) 间)不推进也不清零。
+    events_c = []
+    Ck.t = 5500.0
+    smc = MotionEventState(0.05, 0.02, 15, 3, now_fn=Ck(),
+                           log=lambda m: None, cam="t", confirm_n=2)
+
+    def feedc(r, n=1):
+        for _ in range(n):
+            events_c.extend(smc.on_motion(r))
+            Ck.advance(1.0)
+
+    feedc(0.0, 3)                 # IDLE
+    feedc(0.08)                   # 尖峰 1/2 -> 不触发
+    assert not any(a == "start_rec" for a, _ in events_c)
+    feedc(0.03)                   # 中间区：不清零（计数保持 1）
+    feedc(0.08)                   # 2/2 -> start
+    feedc(0.08, 3)                # 保持
+    feedc(0.01)                   # WAITING 起点（ratio<2%）
+    feedc(0.0, 16)                # 16s > 15s -> stop clear
+    t6b2 = (len(events_c) == 2
+            and events_c[0][0] == "start_rec"
+            and events_c[1] == ("stop_rec", "clear")
+            and smc.state == ST_IDLE)
+    # 计数中断语义：低 ratio(< end)清零
+    Ck.t = 5600.0
+    smc2 = MotionEventState(0.05, 0.02, 15, 3, now_fn=Ck(),
+                            log=lambda m: None, cam="t", confirm_n=2)
+    ev2 = []
+    for r in (0.08, 0.0, 0.08):
+        ev2.extend(smc2.on_motion(r))
+        Ck.advance(1.0)
+    t6b2 = t6b2 and (ev2 == [] and smc2.state == ST_IDLE)
+    print("  [6b2] motion confirm_n=2: spike-no-trigger + mid-not-reset + "
+          "low-reset -> %s" % ("PASS" if t6b2 else "FAIL"))
+    ok = ok and t6b2
 
     # 6c) 人员告警状态机（独立于录像）：人出现发 start、持续无人 16s 发 end
     events_p = []
