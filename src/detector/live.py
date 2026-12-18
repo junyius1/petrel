@@ -147,6 +147,18 @@ class MotionDetector(object):
         self.downsample = max(1, int(downsample))
         self.log = log or (lambda m: None)
         self._bg = None
+        self._last_ratio = 0.0
+
+    def last_ratio(self):
+        """最近一次 on_frame 的变动像素比例（监控/报表用；未初始化 = 0）。"""
+        return self._last_ratio
+
+    def rebaseline(self):
+        """重置背景模型（相机断流恢复后调用）：outage 期间场景/光照可能已
+        变化，用旧背景判定会产生一次性尖峰误报。下一帧 on_frame 重建基线
+        （返回 0.0，不触发）。"""
+        self._bg = None
+        self._last_ratio = 0.0
 
     def on_frame(self, y, w, h):
         import numpy as np
@@ -161,6 +173,7 @@ class MotionDetector(object):
                      "diff_thresh=%d alpha=%.2f"
                      % (yg.shape[1], yg.shape[0], d,
                         int(self.diff_thresh), self.alpha))
+            self._last_ratio = 0.0
             return 0.0
         diff = np.abs(yg - self._bg)
         changed = diff > self.diff_thresh
@@ -170,6 +183,7 @@ class MotionDetector(object):
         upd = ~changed
         if upd.any():
             self._bg[upd] += a * (yg[upd] - self._bg[upd])
+        self._last_ratio = ratio
         return ratio
 
 
@@ -845,6 +859,19 @@ def run_live(cam, cfg_path, stop_evt, log):
     alert_sm = PersonAlertState(no_alert_s, time.time, log, cam)
     motion = MotionDetector(diff_thr, m_alpha, m_ds, log)
     client = PipeClient(cam, timeout=5.0)
+    # 启动对账（2026-12-18 现场实证）：detector 是唯一决定录像生命周期的进程，
+    # 但 recorder(ffmpeg) 跑在 pipe 里且**无 max-duration**——detector 异常退出
+    # （os._exit / 未捕获异常，如 last_ratio bug）时没来得及 stop_rec，pipe 会
+    # 留下孤儿 .incomplete **无限写盘**，且新实例从 IDLE 启动不知道 pipe 还在
+    # 录、停不掉（nir 061404Z 孤儿 266MB 实证）。启动时发一次 STOP_REC 对账：
+    # pipe 未在录 -> "not recording"（无副作用）；在录（= 孤儿）-> 收尾落盘
+    # （rename 成正式 .mp4，内容保留、入队同步 NAS），新实例从干净状态接管。
+    try:
+        r = client.call(proto.PRT_STOP_REC, {})
+        log("startup reconcile: stopped orphan recording file=%s bytes=%s"
+            % (r.get("file", "?"), r.get("bytes", "?")))
+    except Exception as e:
+        log("startup reconcile: no orphan recording (stop_rec: %s)" % e)
     # P8: NPU inference watchdog (hang -> ntfy + os._exit(1), see InferWatchdog)
     # P8.8: on_dead 先记一次 NPU hang（窗口内累计 >= 阈值 => 自动 reboot），
     # 再发看门狗 ntfy。infer hang 是 NPU 变坏的首要信号；若 hang 能自愈，
@@ -869,113 +896,130 @@ def run_live(cam, cfg_path, stop_evt, log):
     stale = {"active": False, "last_log": 0.0}
     import numpy as np
     t_person_start = None
-    while not stop_evt.is_set():
-        t0 = time.time()
-        try:
-            nv12 = client.request_frame(DET_W, DET_H)
-            was_stale = stale["active"]
-            stale["active"] = False
-            if was_stale:
-                # 相机流恢复：背景重设（outage 期间场景/光照可能已变化，
-                # 用旧背景判会产生一次性尖峰误报）
-                motion.rebaseline()
-                log("frame stream recovered -> motion baseline reset")
-            # V1.2：像素变动驱动录像（在 NV12 的 Y 平面直接算，先于推理，
-            # 不依赖 YOLO）
-            y_plane = np.frombuffer(nv12, dtype=np.uint8,
-                                    count=DET_H * DET_W).reshape(DET_H, DET_W)
-            ratio = motion.on_frame(y_plane, DET_W, DET_H)
-            rec_actions = sm.on_motion(ratio)
-            if rec_actions:
-                if any(a == "start_rec" for a, _ in rec_actions):
-                    t_ev_start = time.time()
-                do_actions(client, rec_actions, log)
-            # YOLO：画框 + 人员告警（不再驱动录像，PRD V1.2 §4）
-            img = nv12_to_rgb(nv12, DET_W, DET_H)
-            boxes, run_us = watchdog.run(img)
-            vboxes = det.to_video(boxes, DET_W, DET_H)
-            req = clamp_boxes(vboxes, DET_W, DET_H,
-                              min_area=bspec["min_area"],
-                              min_wh=bspec["min_wh"],
-                              max_wh=bspec["max_wh"],
-                              zones=bspec["zones"])
-            client.call(proto.PRT_SET_BOXES, {"boxes": req, "ttl_ms": BOX_TTL_MS})
-            alert_actions = alert_sm.on_detection(len(req) > 0)
-            if alert_actions:
-                for a, arg in alert_actions:
-                    if a == "person_start":
-                        t_person_start = time.time()
-                    notify_person(notifier, a, arg, cam, vboxes,
-                                  t_person_start, log)
-            if req:
-                n_det += 1
-                top = req[0]
-                log("person n=%d top=(%d,%d %dx%d) npu=%.0fms motion=%.1f%%"
-                    % (len(req), top["x"], top["y"], top["w"], top["h"],
-                       run_us / 1000.0, ratio * 100))
-        except PipeError as e:
-            # P8.4（缺陷 #4，2026-12-09 实证）：pipe 帧龄超看门狗拒绝
-            # REQUEST_FRAME（"frame stale"）= 相机流已死。旧行为"状态机
-            # 不动作"-> 死帧上最后一次 person 永不清除 -> 事件永不结束、
-            # 录像永不 finalize（21min 幽灵识人实证）。现在：清框 + 状态机
-            # 按"无人"推进（15s 无人超时后 stop_rec -> 事件正常收尾落盘
-            # 同步）；日志节流（进入时 1 条 + 每 60s 1 条）。
-            if "frame stale" in e.msg:
-                if not stale["active"]:
-                    stale["active"] = True
-                    stale["last_log"] = time.time()
-                    log("frame stale: %s -> 按无变动/无人处理, 事件将正常收尾"
-                        % e.msg)
-                elif time.time() - stale["last_log"] > 60:
-                    stale["last_log"] = time.time()
-                    log("frame stale continues (相机流仍断) -> 保持无变动/无人")
-                try:
-                    client.call(proto.PRT_SET_BOXES,
-                                {"boxes": [], "ttl_ms": 0})
-                except Exception:
-                    pass
-                # V1.2：流断 = 无帧可比 -> 按"无变动 + 无人"推进两个状态机
-                # （no_motion_timeout 到期 stop_rec -> 事件正常收尾落盘同步）
-                rec_actions = sm.on_motion(0.0)
+    try:
+        while not stop_evt.is_set():
+            t0 = time.time()
+            try:
+                nv12 = client.request_frame(DET_W, DET_H)
+                was_stale = stale["active"]
+                stale["active"] = False
+                if was_stale:
+                    # 相机流恢复：背景重设（outage 期间场景/光照可能已变化，
+                    # 用旧背景判会产生一次性尖峰误报）
+                    motion.rebaseline()
+                    log("frame stream recovered -> motion baseline reset")
+                # V1.2：像素变动驱动录像（在 NV12 的 Y 平面直接算，先于推理，
+                # 不依赖 YOLO）
+                y_plane = np.frombuffer(nv12, dtype=np.uint8,
+                                        count=DET_H * DET_W).reshape(DET_H, DET_W)
+                ratio = motion.on_frame(y_plane, DET_W, DET_H)
+                rec_actions = sm.on_motion(ratio)
                 if rec_actions:
+                    if any(a == "start_rec" for a, _ in rec_actions):
+                        t_ev_start = time.time()
                     do_actions(client, rec_actions, log)
-                alert_actions = alert_sm.on_detection(False)
+                # YOLO：画框 + 人员告警（不再驱动录像，PRD V1.2 §4）
+                img = nv12_to_rgb(nv12, DET_W, DET_H)
+                boxes, run_us = watchdog.run(img)
+                vboxes = det.to_video(boxes, DET_W, DET_H)
+                req = clamp_boxes(vboxes, DET_W, DET_H,
+                                  min_area=bspec["min_area"],
+                                  min_wh=bspec["min_wh"],
+                                  max_wh=bspec["max_wh"],
+                                  zones=bspec["zones"])
+                client.call(proto.PRT_SET_BOXES, {"boxes": req, "ttl_ms": BOX_TTL_MS})
+                alert_actions = alert_sm.on_detection(len(req) > 0)
                 if alert_actions:
                     for a, arg in alert_actions:
-                        notify_person(notifier, a, arg, cam, [],
+                        if a == "person_start":
+                            t_person_start = time.time()
+                        notify_person(notifier, a, arg, cam, vboxes,
                                       t_person_start, log)
-            else:
-                log("pipe unavailable: %s (retry; 状态机不动作)" % e)
-        except Exception as e:
-            log("cycle error: %r (retry)" % e)
-        # P8 RSS 守护：每 5s 查一次（比 pipe 的 5s deadwatch 同频）
-        t_now = time.time()
-        if t_now - t_last_rss > 5.0:
-            t_last_rss = t_now
-            rss_mb = _self_rss_mb()
-            if rss_mb > rss_limit_mb:
-                log("RSS GUARD: VmRSS %.0fMB > %.0fMB -> exit(1) "
-                    "(supervisor/systemd restart recovers)"
-                    % (rss_mb, rss_limit_mb))
-                _rss_guard_notify(notifier, cam, rss_mb, log)
-                os._exit(1)
-        # 自节流：检测周期本身 ~250-400ms；快于 interval 时补睡
-        elapsed_ms = (time.time() - t0) * 1000.0
-        if elapsed_ms < interval_ms and not stop_evt.is_set():
-            time.sleep((interval_ms - elapsed_ms) / 1000.0)
-        # 周期报表（60s）
-        if time.time() - t_last_report > 60:
-            st = None
-            try:
-                st = client.call(proto.PRT_STATS, {})
-            except Exception:
-                pass
-            log("cycle60s: state=%s motion=%.1f%%(trig=%.1f%%) person_frames=%d "
-                "pipe_fps=%s"
-                % (sm.state, motion.last_ratio() * 100, trig * 100, n_det,
-                   st.get("fps_avg", "?") if st else "?"))
-            n_det = 0
-            t_last_report = time.time()
+                if req:
+                    n_det += 1
+                    top = req[0]
+                    log("person n=%d top=(%d,%d %dx%d) npu=%.0fms motion=%.1f%%"
+                        % (len(req), top["x"], top["y"], top["w"], top["h"],
+                           run_us / 1000.0, ratio * 100))
+            except PipeError as e:
+                # P8.4（缺陷 #4，2026-12-09 实证）：pipe 帧龄超看门狗拒绝
+                # REQUEST_FRAME（"frame stale"）= 相机流已死。旧行为"状态机
+                # 不动作"-> 死帧上最后一次 person 永不清除 -> 事件永不结束、
+                # 录像永不 finalize（21min 幽灵识人实证）。现在：清框 + 状态机
+                # 按"无人"推进（15s 无人超时后 stop_rec -> 事件正常收尾落盘
+                # 同步）；日志节流（进入时 1 条 + 每 60s 1 条）。
+                if "frame stale" in e.msg:
+                    if not stale["active"]:
+                        stale["active"] = True
+                        stale["last_log"] = time.time()
+                        log("frame stale: %s -> 按无变动/无人处理, 事件将正常收尾"
+                            % e.msg)
+                    elif time.time() - stale["last_log"] > 60:
+                        stale["last_log"] = time.time()
+                        log("frame stale continues (相机流仍断) -> 保持无变动/无人")
+                    try:
+                        client.call(proto.PRT_SET_BOXES,
+                                    {"boxes": [], "ttl_ms": 0})
+                    except Exception:
+                        pass
+                    # V1.2：流断 = 无帧可比 -> 按"无变动 + 无人"推进两个状态机
+                    # （no_motion_timeout 到期 stop_rec -> 事件正常收尾落盘同步）
+                    rec_actions = sm.on_motion(0.0)
+                    if rec_actions:
+                        do_actions(client, rec_actions, log)
+                    alert_actions = alert_sm.on_detection(False)
+                    if alert_actions:
+                        for a, arg in alert_actions:
+                            notify_person(notifier, a, arg, cam, [],
+                                          t_person_start, log)
+                else:
+                    log("pipe unavailable: %s (retry; 状态机不动作)" % e)
+            except Exception as e:
+                log("cycle error: %r (retry)" % e)
+            # P8 RSS 守护：每 5s 查一次（比 pipe 的 5s deadwatch 同频）
+            t_now = time.time()
+            if t_now - t_last_rss > 5.0:
+                t_last_rss = t_now
+                rss_mb = _self_rss_mb()
+                if rss_mb > rss_limit_mb:
+                    log("RSS GUARD: VmRSS %.0fMB > %.0fMB -> exit(1) "
+                        "(supervisor/systemd restart recovers)"
+                        % (rss_mb, rss_limit_mb))
+                    _rss_guard_notify(notifier, cam, rss_mb, log)
+                    os._exit(1)
+            # 自节流：检测周期本身 ~250-400ms；快于 interval 时补睡
+            elapsed_ms = (time.time() - t0) * 1000.0
+            if elapsed_ms < interval_ms and not stop_evt.is_set():
+                time.sleep((interval_ms - elapsed_ms) / 1000.0)
+            # 周期报表（60s）。遥测失败不得打死主循环（2026-12-18 现场教训：
+            # last_ratio 方法缺失 -> AttributeError -> 重启循环 + 孤儿录像）
+            if time.time() - t_last_report > 60:
+                st = None
+                try:
+                    st = client.call(proto.PRT_STATS, {})
+                except Exception:
+                    pass
+                try:
+                    log("cycle60s: state=%s motion=%.1f%%(trig=%.1f%%) "
+                        "person_frames=%d pipe_fps=%s"
+                        % (sm.state, motion.last_ratio() * 100, trig * 100,
+                           n_det, st.get("fps_avg", "?") if st else "?"))
+                except Exception as te:
+                    log("cycle60s: state=%s (telemetry error: %r)"
+                        % (sm.state, te))
+                n_det = 0
+                t_last_report = time.time()
+    finally:
+        # 2026-12-18 现场教训：detector 崩溃（如遥测 bug）时若不停录像，
+        # pipe 会留下孤儿 .incomplete，下一实例 start_rec 被拒（already
+        # recording）-> 事件永不收尾。任何退出路径都必须强制收尾。
+        try:
+            if sm.state in (ST_RECORDING, ST_WAITING):
+                log("exit path: force stopping active recording")
+                do_actions(client, [("stop_rec", "shutdown")], log)
+                sm.state = ST_IDLE
+        except Exception as fe:
+            log("exit-path force stop failed: %r" % (fe,))
 
     # graceful：仍在录像则停（强制收尾；事件按 shutdown 记录，保留文件）
     if sm.state in (ST_RECORDING, ST_WAITING):
@@ -1265,6 +1309,17 @@ def selftest():
     print("  [6a] motion detector: init=%.2f block=%.2f small-shift=%.2f -> %s"
           % (r_init, r_block, r_small, "PASS" if t6a else "FAIL"))
     ok = ok and t6a
+
+    # 6a2) last_ratio()/rebaseline() 回归防护（2026-12-18 现场：cycle60s 调
+    #      motion.last_ratio() 但方法缺失 -> AttributeError -> systemd 重启
+    #      循环 + pipe 侧 already recording 孤儿录像）
+    md.last_ratio()                          # 未初始化可安全调用
+    md.rebaseline()
+    r_reb = md.on_frame(base, 64, 48)        # 重设后下一帧重建基线 -> 0
+    t6a2 = (r_reb == 0.0 and md.last_ratio() == 0.0)
+    print("  [6a2] motion last_ratio/rebaseline: rebuild=%.2f last_ratio=%.2f -> %s"
+          % (r_reb, md.last_ratio(), "PASS" if t6a2 else "FAIL"))
+    ok = ok and t6a2
 
     # 6b) 状态机：ratio>=5% 触发 -> 持续 -> 连续无变动 16s(>15) 结束
     events_m = []
