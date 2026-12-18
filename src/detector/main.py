@@ -101,11 +101,18 @@ class Detector(object):
     两后端 infer 输出契约一致：3 个 raw 张量 + run_us（RKNN run_us 为 NPU
     纯推理时长；onnx 为含前处理的墙钟），decode_yolo 按 stride 自匹配。"""
 
-    def __init__(self, model, rpath=None, conf_thres=0.5, iou_thres=0.45, max_det=30):
+    def __init__(self, model, rpath=None, conf_thres=0.5, iou_thres=0.45, max_det=30,
+                 onnx_threads=None):
         self.backend = "rknn"
         if model and model.endswith(".onnx"):
             import onnx_bind
-            self.rk = onnx_bind.ONNX(model)
+            # onnx_threads: ORT intra_op 线程数（配置 detector.onnx_intra_op_threads）。
+            # v5n(7.2 GMAC) 甜点 = 2（onnx_bind 默认，12-11 实测）；v8n(8.7 GMAC)
+            # 干净测量 intra=4 更快（509 vs 562ms，12-18），由调用方按模型传。
+            if onnx_threads:
+                self.rk = onnx_bind.ONNX(model, intra_op_threads=int(onnx_threads))
+            else:
+                self.rk = onnx_bind.ONNX(model)
             self.backend = "onnx"
         else:
             import rknn_bind
@@ -140,16 +147,27 @@ class Detector(object):
         """img_nhwc_uint8: (H,W,3) uint8 NHWC。
         返回 (boxes_xyxy 列表, run_us)。boxes 在 (in_w,in_h) 检测分辨率。"""
         raws, run_us = self.rk.infer(img_nhwc_uint8)
-        if self.backend == "onnx":
+        # 后处理按模型变体分派（onnx_bind 以"输出个数"判定 v5/v8）：
+        #   v5 = 3 个 raw 卷积张量 -> decode_person（anchor + obj*cls）
+        #   v8 = 单张量 (1,4+nc,n)  -> decode_person_v8（框/置信度已解码）
+        variant = getattr(self.rk, "variant", "v5")
+        if self.backend == "onnx" and variant == "v8":
             import numpy as np
-            reshaped = [np.asarray(r, dtype="float32") for r in raws]
+            boxes = self.dy.decode_person_v8(
+                np.asarray(raws[0], dtype="float32"),
+                conf_thres=self.conf_thres, iou_thres=self.iou_thres,
+                img_w=self.in_w, img_h=self.in_h, max_det=self.max_det)
         else:
-            reshaped = [self._reshape(r, self.rk.out_attrs[i])
-                        for i, r in enumerate(raws)]
-        boxes = self.dy.decode_person(reshaped, self.in_w, self.in_h,
-                                      conf_thres=self.conf_thres,
-                                      iou_thres=self.iou_thres,
-                                      max_det=self.max_det)
+            if self.backend == "onnx":
+                import numpy as np
+                reshaped = [np.asarray(r, dtype="float32") for r in raws]
+            else:
+                reshaped = [self._reshape(r, self.rk.out_attrs[i])
+                            for i, r in enumerate(raws)]
+            boxes = self.dy.decode_person(reshaped, self.in_w, self.in_h,
+                                          conf_thres=self.conf_thres,
+                                          iou_thres=self.iou_thres,
+                                          max_det=self.max_det)
         return boxes, run_us
 
     def _reshape(self, flat, attr):

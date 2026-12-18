@@ -134,3 +134,58 @@ def boxes_to_video(boxes, src_w, src_h, dst_w, dst_h):
         x, y, w, h, sc = b[:5]
         out.append((x * sx, y * sy, w * sx, h * sy, sc))
     return out
+
+
+# ----------------------------------------------------------------------------
+# YOLOv8 解码（anchor-free，单输出张量）
+# ----------------------------------------------------------------------------
+# v8 导出的 ONNX 输出 output0 = (1, 4+nc, n)：
+#   行 0-3  = cx, cy, w, h（**输入分辨率像素坐标**，模型内部已乘 stride）
+#   行 4+  = 各类别置信度（**已 sigmoid**，无需再过激活）
+# n = 三尺度 anchor 数（640x480 -> 80*60 + 40*30 + 20*15 = 6300）。
+# person = index 0（COCO 80 类），与 v5 一致。
+# 实测（2026-12-18，30 帧真人录像，host A/B）：v8n 对 NIR 单色夜视域召回
+# 显著高于 v5n（NIR @0.45：v5 4/30 漏检 vs v8 30/30；RGB @0.50：13/30 vs 29/30）。
+def decode_person_v8(out, conf_thres, iou_thres, img_w=640, img_h=480,
+                     max_det=30, person_idx=PERSON_IDX):
+    """out: v8 原始输出 (1, 4+nc, n)。返回 [(x,y,w,h,score)]（输入分辨率 xyxy，
+    person 框，按 conf 降序）——与 decode_person 契约一致。"""
+    o = np.asarray(out, dtype=np.float32)
+    if o.ndim == 3:
+        o = o[0]                      # (4+nc, n)
+    if o.shape[0] < 5:
+        return []
+    cx, cy, w, h = o[0], o[1], o[2], o[3]
+    sc = o[4 + person_idx]            # person（已 sigmoid）
+    keep = sc > conf_thres
+    if int(keep.sum()) == 0:
+        return []
+    cx, cy, w, h, sc = cx[keep], cy[keep], w[keep], h[keep], sc[keep]
+    # 裁剪到帧内
+    x1 = np.clip(cx - w / 2, 0, img_w)
+    y1 = np.clip(cy - h / 2, 0, img_h)
+    x2 = np.clip(cx + w / 2, 0, img_w)
+    y2 = np.clip(cy + h / 2, 0, img_h)
+    w, h = x2 - x1, y2 - y1
+    area = np.maximum(w * h, 1e-9)
+    order = sc.argsort()[::-1]
+    keep_ids = []
+    suppress = np.zeros(len(sc), dtype=bool)
+    for i in order:
+        if suppress[i]:
+            continue
+        keep_ids.append(int(i))
+        if len(keep_ids) >= max_det:
+            break
+        x1v = np.maximum(x1[i], x1)
+        y1v = np.maximum(y1[i], y1)
+        x2v = np.minimum(x2[i], x2)
+        y2v = np.minimum(y2[i], y2)
+        inter = np.clip(x2v - x1v, 0, None) * np.clip(y2v - y1v, 0, None)
+        iou = inter / np.maximum(area[i] + area - inter, 1e-9)
+        suppress[np.where((iou > iou_thres) & (np.arange(len(suppress)) != i))[0]] = True
+    res = []
+    for i in keep_ids:
+        res.append((float(x1[i]), float(y1[i]), float(w[i]), float(h[i]), float(sc[i])))
+    res.sort(key=lambda t: -t[4])
+    return res

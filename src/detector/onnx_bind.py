@@ -59,7 +59,13 @@ class ONNX(object):
         dims = inp.shape  # [1, 3, H, W]
         self.in_w = int(dims[3])
         self.in_h = int(dims[2])
-        self._out_names = [o.name for o in self._sess.get_outputs()]
+        outs = self._sess.get_outputs()
+        self._out_names = [o.name for o in outs]
+        # 变体判定（决定后处理走 v5 还是 v8 解码）：
+        #   v5 = 3 个 raw 卷积张量 (1,255,gy,gx)
+        #   v8 = 单张量 (1, 4+nc, n)  anchor-free，框/置信度已解码
+        # 以"输出个数"判别最稳（v5 恒 3 个，v8 恒 1 个）。
+        self.variant = "v8" if len(outs) == 1 else "v5"
         import numpy as np
         self._np = np
 

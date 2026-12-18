@@ -64,6 +64,10 @@ detector:
     rknn: /opt/petrel/models/yolov5n_640x480.rknn
   # 单键模型（backend=auto 或无 models 段时生效）
   model: /opt/petrel/models/yolov5n_640x480_sim.onnx
+  # ORT intra_op 线程数（仅 backend=onnx 生效；缺省 = onnx_bind 默认 2）。
+  # 2026-12-18 设备干净测量（640×480，median）：v5n intra=2 ~335ms；
+  # v8n intra=2 ~562ms / intra=4 ~509ms —— v8n 起建议 4（不超订阅 2×A72+4×A53）。
+  onnx_intra_op_threads: 4
   # 检测帧：pipe 侧 RGA 缓存的 clean 640×480 NV12（与视频同分辨率，无 letterbox）；
   # 640×480 视频目标下坐标恒等映射（P2 时代 ×1.6 映射回 1024×768 已作废）
   input_width: 640

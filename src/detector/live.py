@@ -822,7 +822,8 @@ def run_live(cam, cfg_path, stop_evt, log):
     def _init_worker():
         det_box["det"] = Detector(model, rpath=rpath, conf_thres=conf,
                                   iou_thres=float(dsec.get("iou_threshold", 0.45)),
-                                  max_det=int(dsec.get("max_det", 30)))
+                                  max_det=int(dsec.get("max_det", 30)),
+                                  onnx_threads=dsec.get("onnx_intra_op_threads"))
     iw = threading.Thread(target=_init_worker)
     iw.daemon = True
     iw.start()
@@ -1100,7 +1101,8 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
     det = Detector(model, rpath=(dsec.get("npu") or {}).get("rpath", "/usr/lib"),
                    conf_thres=conf,
                    iou_thres=float(dsec.get("iou_threshold", 0.45)),
-                   max_det=int(dsec.get("max_det", 30)))
+                   max_det=int(dsec.get("max_det", 30)),
+                   onnx_threads=dsec.get("onnx_intra_op_threads"))
     clk = VirtualClock(step_s)
     sm = MotionEventState(trig, end_thr, no_motion_s, min_event_s,
                           clk, log, cam)
