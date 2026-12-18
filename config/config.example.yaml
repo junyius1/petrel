@@ -123,9 +123,32 @@ recording:
     protect_unsynced: true              # 未 SYNCED 文件永不被清理
 
 event:
-  no_person_timeout_sec: 15             # 最后一次检出后持续无人的收尾超时
+  # V1.2（2026-12-18）：录像触发 = 像素变动（motion 段），YOLO 只发人员告警。
+  # no_person_timeout_sec 保留为 no_motion_timeout_sec 的兼容回退键。
+  no_motion_timeout_sec: 15             # 无像素变动收尾超时（V1.2 录像结束条件）
+  no_person_timeout_sec: 15             # 兼容旧键（无 no_motion 时回退）
+  no_alert_timeout_sec: 15              # 人员告警收尾超时（V1.2：与录像解耦，
+                                        # 只决定 person_end ntfy 何时发）
   jitter_tolerance_sec: 1.5             # 短抖动不结束事件
-  min_event_sec: 3                      # 最短事件时长（防抖触发）
+  min_event_sec: 3                      # 最短事件时长（防抖触发，< 此值的
+                                        # 录像事件删文件）
+
+# 像素变动检测（V1.2，PRD §4.1）：录像触发条件，每相机独立，与 YOLO 解耦。
+# 在 NV12 的 Y 平面做（免 RGB 转换），自适应背景（EMA，只更新非变动像素）
+# + 逐像素差分。全部可配置，不得硬编码（PRD §9）。
+motion:
+  trigger_ratio: 0.05                   # 触发阈值：变动像素 >= 5% 整幅画面 ->
+                                        # 启动录像（2026-12-18 用户定案 5%；
+                                        # 考虑相机噪声，过低会录太多）
+  end_ratio: 0.02                       # 无变动结束阈值：低于 2% 才开始计
+                                        # no_motion_timeout；回到 [end,trigger)
+                                        # 只暂停计时（建议低于 trigger）
+  diff_threshold: 12                    # 逐像素差分阈值：|Y-背景| >= 12 (0-255)
+                                        # 才计为变动像素（调高 = 更抗噪但小动作漏检）
+  bg_alpha: 0.05                        # 背景 EMA 系数（越小基线越稳；全局亮度
+                                        # 变化被吸收 -> A07b 误触发抑制）
+  downsample: 1                         # 灰度下采样倍数（1=640x480 原分辨率；
+                                        # 2 -> 320x240 省 CPU，比例语义不变）
 
 # NAS 连接参数（ip/smb_share/smb_path/smb_username/smb_password）在
 # credentials.local.yaml 的 nas 段（600 权限，不入库，PRD §14.13）；

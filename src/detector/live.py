@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-petrel-detector live — P4：活帧检测 + 人员事件状态机 + 自动录像
+petrel-detector live — P4 起活帧检测 + 事件状态机 + 自动录像
+（V1.2 2026-12-18：录像触发 = 像素变动；YOLO 降为画框 + 人员告警）
 
 每相机一个常驻进程（与 petrel-pipe 对称，事件两路独立，PRD §4.1）：
     python3 live.py --cam rgb --config <cfg>
@@ -9,27 +10,36 @@ petrel-detector live — P4：活帧检测 + 人员事件状态机 + 自动录�
 
 轮询循环（检测周期自节流 2–5 fps，无需外部定时器）：
     request_frame（干净 NV12 640x480，未画框）
+      -> 像素变动检测（V1.2，在 Y 平面做，不依赖 YOLO）：
+           背景模型（alpha 缓慢更新）+ 逐像素差分阈值
+           -> 变动像素比例 ratio
+           -> 录像事件状态机（PRD §4.2）：
+               IDLE --ratio>=trigger--> RECORDING（start_rec,
+                   event_id=motion_<UTC>_<seq>）
+               RECORDING --ratio>=end--> 刷新 last_active
+               RECORDING --ratio<end--> WAITING_FOR_CLEAR（继续录像，
+                   开始无变动倒计时）
+               WAITING_FOR_CLEAR --ratio>=end--> RECORDING（重置）
+               WAITING_FOR_CLEAR --无变动 >= no_motion_timeout_sec-->
+                   stop_rec -> IDLE；事件时长 < min_event_sec 时删除
+                   录像文件（防抖触发，PRD event.min_event_sec）
       -> NV12 -> RGB（numpy 向量化，BT.601 limited，检测用途色度近似）
-      -> RKNN 推理（~13ms NPU）+ YOLOv5n person 解码（decode_yolo）
-      -> 坐标映射到视频分辨率（640x480 目标下恒等）+ clamp 到帧内
+      -> YOLO 推理（onnx ~470-590ms CPU / rknn ~13ms NPU）+ person 解码
+      -> 坐标映射到视频分辨率 + clamp 到帧内
       -> set_boxes（ttl_ms=2000：检测断流时框 2s 内自动消失）
-    事件状态机（PRD §4.2）：
-        IDLE  --有人-->  RECORDING（start_rec, event_id=person_<UTC>_<seq>）
-        RECORDING --有人-->  刷新 last_seen
-        RECORDING --无人-->  WAITING_FOR_CLEAR（继续录像，开始无人倒计时）
-        WAITING_FOR_CLEAR --有人-->  RECORDING（重置，抖动容忍：1.5s 内
-            再现即由 no_person_timeout 的 last_seen 重置机制天然吸收）
-        WAITING_FOR_CLEAR --无人持续 >= no_person_timeout_sec-->
-            stop_rec -> IDLE；事件时长 < min_event_sec 时删除录像文件
-            （防抖触发，PRD event.min_event_sec）
+      -> 人员告警状态机（V1.2：独立于录像，只发 ntfy，不驱动 start/stop）：
+           NONE --有人--> ALERTING
+           ALERTING --无人--> WAITING
+           WAITING --无人 >= no_alert_timeout_sec--> NONE（发 person_end）
 
 验证模式（场景无人时打通全链路）：
     --replay <npz>...  帧源换静态帧（RGB NHWC），其余全走真实 UDS
         （set_boxes/start_rec/stop_rec 都打到活着的 petrel-pipe），
         状态机用虚拟时钟：每帧推进 --replay-step-sec（默认 1.0s），
-        15s 无人超时在几秒真实时间内走完。
-    --selftest   NV12<->RGB 往返误差 + 状态机脚本断言 + clamp 边界，
-        不需要设备/NPU/pipe，主机可跑（python3 + numpy）。
+        15s 无变动/无人超时在几秒真实时间内走完。
+    --selftest   NV12<->RGB 往返误差 + 人员/像素变动状态机脚本断言
+        + clamp 边界 + 像素变动判定，不需要设备/NPU/pipe，
+        主机可跑（python3 + numpy）。
 
 设备依赖：numpy + ctypes + PyYAML（设备自带）。Python 3.6 兼容
 （无 f-string、无 capture_output、无 walrus）。
@@ -107,6 +117,60 @@ def rgb_to_nv12(rgb, w, h):
     uv[:, :, 1] = v[::2, ::2].clip(0, 255)
     out[h * w:] = uv.ravel()
     return out
+
+
+# ----------------------------------------------------------------------------
+# 像素变动检测（PRD V1.2 §4.1）：录像触发，与 YOLO 解耦
+# ----------------------------------------------------------------------------
+PA_NONE = "PA_NONE"            # 人员告警状态机（只发 ntfy，不驱动录像）
+PA_ALERTING = "PA_ALERTING"
+PA_WAITING = "PA_WAITING"
+
+
+class MotionDetector(object):
+    """逐帧灰度变动检测：自适应背景（EMA）+ 逐像素差分。
+
+    背景模型（PRD §4.1"参考帧策略"选定的稳健方案）：
+      - background 为下采样灰度 float32，指数滑动平均（alpha 越小基线越稳）。
+      - **只更新非变动像素**（运动目标区冻结）：运动目标不被吸收 -> 持续运动
+        期间持续判定为"有变动"；静止背景（含 IR 补光/自动曝光的全局亮度变化）
+        被 EMA 全局吸收 -> 不产生持续的误触发（PRD A07b 误触发抑制）。
+      - 空房间 = 基线；人进入 = 相对基线的持续变动；人离开 = 回落基线 = 无变动。
+    on_frame(y, w, h) 每帧一次，y = 灰度 (h,w)（直接取 NV12 的 Y 平面，省 CPU）。
+    返回变动像素比例 (0.0-1.0)：|y-bg| > diff_thresh 的像素占比。
+    downsample>1 时在下采样灰度上算（比例语义不变，省 CPU，写入日志）。
+    numpy 全向量化（设备 numpy 1.13 兼容，无逐像素 Python 循环）。"""
+
+    def __init__(self, diff_thresh, alpha, downsample=1, log=None):
+        self.diff_thresh = float(diff_thresh)
+        self.alpha = float(alpha)
+        self.downsample = max(1, int(downsample))
+        self.log = log or (lambda m: None)
+        self._bg = None
+
+    def on_frame(self, y, w, h):
+        import numpy as np
+        d = self.downsample
+        if d > 1:
+            y = y[:h - h % d, :w - w % d].reshape(h // d, d, w // d, d)
+            y = y.mean(axis=(1, 3))
+        yg = y.astype("float32")
+        if self._bg is None or self._bg.shape != yg.shape:
+            self._bg = yg.copy()
+            self.log("motion baseline init size=%dx%d downsample=%d "
+                     "diff_thresh=%d alpha=%.2f"
+                     % (yg.shape[1], yg.shape[0], d,
+                        int(self.diff_thresh), self.alpha))
+            return 0.0
+        diff = np.abs(yg - self._bg)
+        changed = diff > self.diff_thresh
+        ratio = float(changed.mean())
+        # 只更新非变动区（背景自适应含全局光照；运动目标冻结不吸收）
+        a = self.alpha
+        upd = ~changed
+        if upd.any():
+            self._bg[upd] += a * (yg[upd] - self._bg[upd])
+        return ratio
 
 
 # ----------------------------------------------------------------------------
@@ -223,6 +287,132 @@ def clamp_boxes(vboxes, w, h, min_size=2, min_area=0, min_wh=0, max_wh=0,
             continue
         out.append({"x": x1, "y": y1, "w": cw, "h": ch})
     return out
+
+
+class MotionEventState(object):
+    """纯逻辑状态机（PRD V1.2 §4.2 像素变动事件）：录像由运动比例驱动，
+    与 YOLO 人员检测**解耦**（YOLO 只管画框与人员 ntfy，见 PersonAlertState）。
+    on_motion(ratio) 每帧一次（ratio=变动像素比例 0.0-1.0），返回动作列表：
+        [("start_rec", event_id)] / [("stop_rec", reason)] / []
+    结束双阈值（PRD §4.2）：ratio < end_thresh 才开始计 no_motion 超时，
+    回到 [end_thresh, trigger) 区间只暂停计时（WAITING_FOR_CLEAR），
+    再次 >= trigger 则重置计时。"""
+
+    def __init__(self, trigger, end_thresh, no_motion_s, min_event_s,
+                 now_fn, log, cam):
+        self.trigger = float(trigger)
+        self.end_thresh = float(end_thresh)
+        self.timeout = float(no_motion_s)
+        self.min_event = float(min_event_s)
+        self.now = now_fn
+        self.log = log
+        self.cam = cam
+        self.state = ST_IDLE
+        self.last_motion = None
+        self.rec_start = None
+        self.seq = 0
+
+    def _event_id(self, now):
+        self.seq += 1
+        return "motion_%s_%d" % (time.strftime("%Y%m%dT%H%M%SZ",
+                                               time.gmtime(now)), self.seq)
+
+    def on_motion(self, ratio):
+        now = self.now()
+        actions = []
+        if ratio >= self.trigger:
+            if self.state == ST_IDLE:
+                self.state = ST_RECORDING
+                self.rec_start = now
+                self.last_motion = now
+                eid = self._event_id(now)
+                self.log("MOTION EVENT START %s (ratio=%.1f%% >= "
+                         "trigger=%.1f%%, no_motion_timeout=%.0fs)"
+                         % (eid, ratio * 100, self.trigger * 100,
+                            self.timeout))
+                actions.append(("start_rec", eid))
+            else:
+                if self.state == ST_WAITING:
+                    self.log("MOTION EVENT RESUME (ratio=%.1f%% >= trigger, "
+                             "timer reset)" % (ratio * 100,))
+                self.state = ST_RECORDING
+                self.last_motion = now
+        elif ratio < self.end_thresh:
+            if self.state == ST_RECORDING:
+                self.state = ST_WAITING
+                self.log("low motion (ratio=%.1f%% < end=%.1f%%) -> "
+                         "WAITING_FOR_CLEAR (keep recording %.0fs)"
+                         % (ratio * 100, self.end_thresh * 100,
+                            self.timeout))
+            elif self.state == ST_WAITING:
+                idle = now - self.last_motion
+                if idle >= self.timeout:
+                    dur = now - self.rec_start
+                    reason = "clear" if dur >= self.min_event else "too_short"
+                    self.log("MOTION EVENT END reason=%s (idle=%.1fs, "
+                             "dur=%.1fs, last_ratio=%.1f%%)"
+                             % (reason, idle, dur, ratio * 100))
+                    actions.append(("stop_rec", reason))
+                    self.state = ST_IDLE
+                    self.last_motion = None
+                    self.rec_start = None
+        return actions
+
+
+class PersonAlertState(object):
+    """YOLO 人员**告警**状态机（V1.2：录像触发已移交 MotionEventState，
+    本类只管 ntfy 人员通知，不再驱动 start_rec/stop_rec）。
+    on_detection(has_person) 每帧一次，返回事件边界动作：
+        [("person_start", event_id)] / [("person_end", event_id)] / []
+    结束条件与录像解耦：连续 no_alert_s 无人（独立于运动事件是否仍在进行）。"""
+
+    def __init__(self, no_alert_s, now_fn, log, cam):
+        self.timeout = float(no_alert_s)
+        self.now = now_fn
+        self.log = log
+        self.cam = cam
+        self.state = PA_NONE
+        self.last_seen = None
+        self.ev_start = None
+        self.seq = 0
+        self._last_eid = "?"
+
+    def _event_id(self, now):
+        self.seq += 1
+        return "person_%s_%d" % (time.strftime("%Y%m%dT%H%M%SZ",
+                                               time.gmtime(now)), self.seq)
+
+    def on_detection(self, has_person):
+        now = self.now()
+        actions = []
+        if has_person:
+            if self.state == PA_NONE:
+                self.state = PA_ALERTING
+                self.ev_start = now
+                self.last_seen = now
+                eid = self._event_id(now)
+                self._last_eid = eid
+                self.log("person alert START %s (no_alert_timeout=%.0fs)"
+                         % (eid, self.timeout))
+                actions.append(("person_start", eid))
+            else:
+                if self.state == PA_WAITING:
+                    self.log("person alert RESUME (re-appeared)")
+                self.state = PA_ALERTING
+                self.last_seen = now
+        else:
+            if self.state == PA_ALERTING:
+                self.state = PA_WAITING
+            elif self.state == PA_WAITING:
+                idle = now - self.last_seen
+                if idle >= self.timeout:
+                    self.log("person alert END %s (idle=%.1fs, dur=%.1fs)"
+                             % (self._last_eid, idle, now - self.ev_start))
+                    actions.append(("person_end", self._last_eid))
+                    self.state = PA_NONE
+                    self.last_seen = None
+                    self.ev_start = None
+        return actions
 
 
 def box_filter_spec(dsec, cam):
@@ -536,16 +726,17 @@ def build_notifier(nsec, log):
     return n
 
 
-def notify_event(notifier, action, arg, cam, vboxes, t_ev_start, log):
-    """事件边界 ntfy。永不抛异常（调用方再包一层双保险）。"""
+def notify_person(notifier, action, arg, cam, vboxes, t_person_start, log):
+    """人员告警边界 ntfy（V1.2：只发人员通知，不驱动录像）。
+    永不抛异常（调用方再包一层双保险）。"""
     if notifier is None:
         return
     try:
-        if action == "start_rec":
+        if action == "person_start":
             top = max(vboxes, key=lambda b: b[4]) if vboxes else (0, 0, 0, 0, 0.0)
             notifier.event_start(cam, len(vboxes), top[4], arg)
-        elif action == "stop_rec":
-            dur = (time.time() - t_ev_start) if t_ev_start else 0.0
+        elif action == "person_end":
+            dur = (time.time() - t_person_start) if t_person_start else 0.0
             notifier.event_end(cam, dur, arg)
     except Exception as e:
         log("ntfy notify error (ignored): %r" % (e,))
@@ -559,7 +750,20 @@ def run_live(cam, cfg_path, stop_evt, log):
     import proto
     from proto import PipeClient, PipeError
 
-    dsec, esec, nsec = load_sections(cfg_path, "detector", "event", "ntfy")
+    dsec, esec, nsec, msec = load_sections(
+        cfg_path, "detector", "event", "ntfy", "motion")
+    # V1.2：录像触发 = 像素变动（PRD §4.1）。阈值/参考帧参数在 motion 段，
+    # 缺省即生效（trigger 5% / diff 12 / alpha 0.05 / 1x）；
+    # event.* 保留 no_motion_timeout_sec / min_event_sec（旧键兼容回退）。
+    trig = float(msec.get("trigger_ratio", 0.05))
+    end_thr = float(msec.get("end_ratio", 0.02))
+    diff_thr = float(msec.get("diff_threshold", 12))
+    m_alpha = float(msec.get("bg_alpha", 0.05))
+    m_ds = int(msec.get("downsample", 1))
+    no_motion_s = float(esec.get("no_motion_timeout_sec",
+                                 esec.get("no_person_timeout_sec", 15)))
+    min_event_s = float(esec.get("min_event_sec", 3))
+    no_alert_s = float(esec.get("no_alert_timeout_sec", 15))
     try:
         # 后端标记：backend 取 rknn/onnx 时决定实际跑哪个模型（见 main.resolve_model）
         model = resolve_model(dsec.get("model"), dsec)
@@ -572,14 +776,15 @@ def run_live(cam, cfg_path, stop_evt, log):
     interval_ms = int(dsec.get("poll_interval_ms", 250))
     conf = conf_for_cam(dsec, cam)
     bspec = box_filter_spec(dsec, cam)
-    no_person_s = float(esec.get("no_person_timeout_sec", 15))
-    min_event_s = float(esec.get("min_event_sec", 3))
     notifier = build_notifier(nsec, log)
     t_ev_start = None
 
     log("detector live starting cam=%s model=%s conf=%.2f filter=%s "
-        "interval=%dms no_person_timeout=%.0fs min_event=%.0fs"
-        % (cam, model, conf, bspec, interval_ms, no_person_s, min_event_s))
+        "interval=%dms | motion-trigger: trigger=%.1f%% end=%.1f%% "
+        "diff>=%d alpha=%.2f ds=%d no_motion_timeout=%.0fs min_event=%.0fs"
+        " | person-alert: no_alert_timeout=%.0fs"
+        % (cam, model, conf, bspec, interval_ms, trig * 100, end_thr * 100,
+           int(diff_thr), m_alpha, m_ds, no_motion_s, min_event_s, no_alert_s))
 
     rpath = (dsec.get("npu") or {}).get("rpath") or "/usr/lib"
     # P8.8: NPU hang -> 自动 reboot（阈值/窗口，默认 3 次 / 300s）
@@ -634,7 +839,11 @@ def run_live(cam, cfg_path, stop_evt, log):
                 log("init watchdog ntfy failed (ignored): %r" % (ex,))
         os._exit(1)
     det = det_box["det"]
-    sm = PersonEventState(no_person_s, min_event_s, time.time, log, cam)
+    # V1.2：录像 = 像素变动事件状态机；人员告警 = 独立状态机（不再驱动录像）
+    sm = MotionEventState(trig, end_thr, no_motion_s, min_event_s,
+                          time.time, log, cam)
+    alert_sm = PersonAlertState(no_alert_s, time.time, log, cam)
+    motion = MotionDetector(diff_thr, m_alpha, m_ds, log)
     client = PipeClient(cam, timeout=5.0)
     # P8: NPU inference watchdog (hang -> ntfy + os._exit(1), see InferWatchdog)
     # P8.8: on_dead 先记一次 NPU hang（窗口内累计 >= 阈值 => 自动 reboot），
@@ -658,11 +867,30 @@ def run_live(cam, cfg_path, stop_evt, log):
     t_last_rss = time.time()
     # P8.4（缺陷 #4）：frame-stale 状态（pipe 拒绝过期帧时的日志节流）
     stale = {"active": False, "last_log": 0.0}
+    import numpy as np
+    t_person_start = None
     while not stop_evt.is_set():
         t0 = time.time()
         try:
             nv12 = client.request_frame(DET_W, DET_H)
+            was_stale = stale["active"]
             stale["active"] = False
+            if was_stale:
+                # 相机流恢复：背景重设（outage 期间场景/光照可能已变化，
+                # 用旧背景判会产生一次性尖峰误报）
+                motion.rebaseline()
+                log("frame stream recovered -> motion baseline reset")
+            # V1.2：像素变动驱动录像（在 NV12 的 Y 平面直接算，先于推理，
+            # 不依赖 YOLO）
+            y_plane = np.frombuffer(nv12, dtype=np.uint8,
+                                    count=DET_H * DET_W).reshape(DET_H, DET_W)
+            ratio = motion.on_frame(y_plane, DET_W, DET_H)
+            rec_actions = sm.on_motion(ratio)
+            if rec_actions:
+                if any(a == "start_rec" for a, _ in rec_actions):
+                    t_ev_start = time.time()
+                do_actions(client, rec_actions, log)
+            # YOLO：画框 + 人员告警（不再驱动录像，PRD V1.2 §4）
             img = nv12_to_rgb(nv12, DET_W, DET_H)
             boxes, run_us = watchdog.run(img)
             vboxes = det.to_video(boxes, DET_W, DET_H)
@@ -672,19 +900,19 @@ def run_live(cam, cfg_path, stop_evt, log):
                               max_wh=bspec["max_wh"],
                               zones=bspec["zones"])
             client.call(proto.PRT_SET_BOXES, {"boxes": req, "ttl_ms": BOX_TTL_MS})
-            actions = sm.on_detection(len(req) > 0)
-            if actions:
-                if any(a == "start_rec" for a, _ in actions):
-                    t_ev_start = time.time()
-                do_actions(client, actions, log)
-                for a, arg in actions:
-                    notify_event(notifier, a, arg, cam, vboxes, t_ev_start, log)
+            alert_actions = alert_sm.on_detection(len(req) > 0)
+            if alert_actions:
+                for a, arg in alert_actions:
+                    if a == "person_start":
+                        t_person_start = time.time()
+                    notify_person(notifier, a, arg, cam, vboxes,
+                                  t_person_start, log)
             if req:
                 n_det += 1
                 top = req[0]
-                log("person n=%d top=(%d,%d %dx%d) npu=%.0fms"
+                log("person n=%d top=(%d,%d %dx%d) npu=%.0fms motion=%.1f%%"
                     % (len(req), top["x"], top["y"], top["w"], top["h"],
-                       run_us / 1000.0))
+                       run_us / 1000.0, ratio * 100))
         except PipeError as e:
             # P8.4（缺陷 #4，2026-12-09 实证）：pipe 帧龄超看门狗拒绝
             # REQUEST_FRAME（"frame stale"）= 相机流已死。旧行为"状态机
@@ -696,24 +924,26 @@ def run_live(cam, cfg_path, stop_evt, log):
                 if not stale["active"]:
                     stale["active"] = True
                     stale["last_log"] = time.time()
-                    log("frame stale: %s -> 按无人处理, 事件将正常收尾"
+                    log("frame stale: %s -> 按无变动/无人处理, 事件将正常收尾"
                         % e.msg)
                 elif time.time() - stale["last_log"] > 60:
                     stale["last_log"] = time.time()
-                    log("frame stale continues (相机流仍断) -> 保持无人")
+                    log("frame stale continues (相机流仍断) -> 保持无变动/无人")
                 try:
                     client.call(proto.PRT_SET_BOXES,
                                 {"boxes": [], "ttl_ms": 0})
                 except Exception:
                     pass
-                actions = sm.on_detection(False)
-                if actions:
-                    if any(a == "start_rec" for a, _ in actions):
-                        t_ev_start = time.time()
-                    do_actions(client, actions, log)
-                    for a, arg in actions:
-                        notify_event(notifier, a, arg, cam, [],
-                                     t_ev_start, log)
+                # V1.2：流断 = 无帧可比 -> 按"无变动 + 无人"推进两个状态机
+                # （no_motion_timeout 到期 stop_rec -> 事件正常收尾落盘同步）
+                rec_actions = sm.on_motion(0.0)
+                if rec_actions:
+                    do_actions(client, rec_actions, log)
+                alert_actions = alert_sm.on_detection(False)
+                if alert_actions:
+                    for a, arg in alert_actions:
+                        notify_person(notifier, a, arg, cam, [],
+                                      t_person_start, log)
             else:
                 log("pipe unavailable: %s (retry; 状态机不动作)" % e)
         except Exception as e:
@@ -740,8 +970,10 @@ def run_live(cam, cfg_path, stop_evt, log):
                 st = client.call(proto.PRT_STATS, {})
             except Exception:
                 pass
-            log("cycle60s: state=%s person_frames=%d pipe_fps=%s"
-                % (sm.state, n_det, st.get("fps_avg", "?") if st else "?"))
+            log("cycle60s: state=%s motion=%.1f%%(trig=%.1f%%) person_frames=%d "
+                "pipe_fps=%s"
+                % (sm.state, motion.last_ratio() * 100, trig * 100, n_det,
+                   st.get("fps_avg", "?") if st else "?"))
             n_det = 0
             t_last_report = time.time()
 
@@ -750,6 +982,7 @@ def run_live(cam, cfg_path, stop_evt, log):
         log("shutdown: stopping active recording")
         do_actions(client, [("stop_rec", "shutdown")], log)
         sm.state = ST_IDLE      # 关停即终结事件，退出日志状态一致
+    # V1.2：像素变动录像 = 本进程核心功能，shutdown 路径必须显式收尾
     if notifier is not None:
         try:
             notifier.flush(2.0)   # 给在途 ntfy 告警最多 2s 排空（超时可丢）
@@ -781,12 +1014,22 @@ def load_npz_frames(path):
     return z["frames"]
 
 
+def _y_plane_from_rgb(img, w, h):
+    """RGB NHWC uint8 -> 亮度 Y 平面（2D uint8）。replay 帧源是 RGB，
+    取加权亮度近似 NV12 的 Y（仅用于 replay 的 motion 验证，非生产路径）。"""
+    import numpy as np
+    f = img.astype(np.int32)
+    y = (38 * f[:, :, 0] + 75 * f[:, :, 1] + 15 * f[:, :, 2] + 64) // 128
+    return y.clip(0, 255).astype(np.uint8)[:h, :w]
+
+
 def run_replay(cam, cfg_path, npz_paths, step_s, log):
     from main import Detector, resolve_model
     import proto
     from proto import PipeClient
 
-    dsec, esec, nsec = load_sections(cfg_path, "detector", "event", "ntfy")
+    dsec, esec, nsec, msec = load_sections(
+        cfg_path, "detector", "event", "ntfy", "motion")
     try:
         model = resolve_model(dsec.get("model"), dsec)
     except ValueError as e:
@@ -797,22 +1040,34 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
         return 2
     conf = conf_for_cam(dsec, cam)
     bspec = box_filter_spec(dsec, cam)
-    no_person_s = float(esec.get("no_person_timeout_sec", 15))
+    trig = float(msec.get("trigger_ratio", 0.05))
+    end_thr = float(msec.get("end_ratio", 0.02))
+    diff_thr = float(msec.get("diff_threshold", 12))
+    m_alpha = float(msec.get("bg_alpha", 0.05))
+    m_ds = int(msec.get("downsample", 1))
+    no_motion_s = float(esec.get("no_motion_timeout_sec",
+                                 esec.get("no_person_timeout_sec", 15)))
     min_event_s = float(esec.get("min_event_sec", 3))
+    no_alert_s = float(esec.get("no_alert_timeout_sec", 15))
     notifier = build_notifier(nsec, log)
     t_ev_start = None
+    t_person_start = None
 
     det = Detector(model, rpath=(dsec.get("npu") or {}).get("rpath", "/usr/lib"),
                    conf_thres=conf,
                    iou_thres=float(dsec.get("iou_threshold", 0.45)),
                    max_det=int(dsec.get("max_det", 30)))
     clk = VirtualClock(step_s)
-    sm = PersonEventState(no_person_s, min_event_s, clk, log, cam)
+    sm = MotionEventState(trig, end_thr, no_motion_s, min_event_s,
+                          clk, log, cam)
+    alert_sm = PersonAlertState(no_alert_s, clk, log, cam)
+    motion = MotionDetector(diff_thr, m_alpha, m_ds, log)
     client = PipeClient(cam, timeout=5.0)
 
     log("replay starting cam=%s npz=%d files step=%.1fs/vframe "
-        "no_person_timeout=%.0fs(min_event=%.0fs) filter=%s"
-        % (cam, len(npz_paths), step_s, no_person_s, min_event_s, bspec))
+        "trigger=%.1f%% no_motion_timeout=%.0fs(min_event=%.0fs) filter=%s"
+        % (cam, len(npz_paths), step_s, trig * 100, no_motion_s,
+           min_event_s, bspec))
 
     total = 0
     n_person = 0
@@ -821,6 +1076,15 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
         log("replay file=%s frames=%d" % (os.path.basename(path), len(frames)))
         for i, img in enumerate(frames):
             t0 = time.time()
+            # V1.2：像素变动驱动录像
+            y_plane = _y_plane_from_rgb(img, DET_W, DET_H)
+            ratio = motion.on_frame(y_plane, DET_W, DET_H)
+            rec_actions = sm.on_motion(ratio)
+            if rec_actions:
+                if any(a == "start_rec" for a, _ in rec_actions):
+                    t_ev_start = time.time()
+                do_actions(client, rec_actions, log)
+            # YOLO：画框 + 人员告警
             boxes, run_us = det.infer(img)
             vboxes = det.to_video(boxes, DET_W, DET_H)
             req = clamp_boxes(vboxes, DET_W, DET_H,
@@ -829,31 +1093,33 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
                               max_wh=bspec["max_wh"],
                               zones=bspec["zones"])
             client.call(proto.PRT_SET_BOXES, {"boxes": req, "ttl_ms": BOX_TTL_MS})
-            actions = sm.on_detection(len(req) > 0)
-            if actions:
-                if any(a == "start_rec" for a, _ in actions):
-                    t_ev_start = time.time()
-                do_actions(client, actions, log)
-                for a, arg in actions:
-                    notify_event(notifier, a, arg, cam, vboxes, t_ev_start, log)
+            alert_actions = alert_sm.on_detection(len(req) > 0)
+            if alert_actions:
+                for a, arg in alert_actions:
+                    if a == "person_start":
+                        t_person_start = time.time()
+                    notify_person(notifier, a, arg, cam, vboxes,
+                                  t_person_start, log)
             if req:
                 n_person += 1
                 top = req[0]
                 log("vframe %-3d person n=%d top=(%d,%d %dx%d) "
-                    "realt=%.0fms vclock=%.1fs"
+                    "motion=%.1f%% realt=%.0fms vclock=%.1fs"
                     % (i, len(req), top["x"], top["y"], top["w"], top["h"],
-                       (time.time() - t0) * 1000.0, clk.t))
+                       ratio * 100, (time.time() - t0) * 1000.0, clk.t))
             total += 1
             clk.advance()
-    # 收尾：若仍在事件内，补 enough 无人帧强制结束（验证 stop 路径）。
-    # 直接喂无人（不跑 NPU——空输入必 0 检出，省算力且结果确定）。
+    # 收尾：若仍在事件内，补 enough 无变动帧强制结束（验证 stop 路径）。
+    # 喂 0.0 比例（不跑 NPU——空输入必 0 检出，省算力且结果确定）。
     if sm.state != ST_IDLE:
-        log("replay: %d empty frames to flush event" % (int(no_person_s / step_s) + 1))
+        log("replay: %d no-motion frames to flush event"
+            % (int(no_motion_s / step_s) + 1))
         client.call(proto.PRT_SET_BOXES, {"boxes": [], "ttl_ms": BOX_TTL_MS})
-        for _ in range(int(no_person_s / step_s) + 1):
-            actions = sm.on_detection(False)
-            if actions:
-                do_actions(client, actions, log)
+        for _ in range(int(no_motion_s / step_s) + 1):
+            rec_actions = sm.on_motion(0.0)
+            if rec_actions:
+                do_actions(client, rec_actions, log)
+            alert_sm.on_detection(False)
             clk.advance()
     det.release()
     log("replay done: vframes=%d person_frames=%d final_state=%s"
@@ -983,6 +1249,67 @@ def selftest():
     print("  [5] NIR exclusion zone (fp dropped, person kept): %s -> %s"
           % (cs, "PASS" if t5 else "FAIL"))
     ok = ok and t5
+
+    # 6) V1.2 像素变动：MotionDetector 判定 + MotionEventState 状态机
+    #    （64x48 小画面，ds=1；16x16 亮块 = 256/3072 ≈ 8.3%）
+    md = MotionDetector(12, 0.05, 1, log=lambda m: None)
+    base = np.full((48, 64), 128, dtype="uint8")
+    r_init = md.on_frame(base, 64, 48)              # 首帧无背景 -> 0
+    fr = base.copy()
+    fr[10:26, 10:26] = 230                          # 亮块（+102，远超阈值 12）
+    r_block = md.on_frame(fr, 64, 48)               # ≈8.3%
+    fr2 = base.copy()                               # 小幅全局偏移 +5 < 12 -> 0
+    fr2 = np.minimum(fr2.astype(np.int32) + 5, 255).astype("uint8")
+    r_small = md.on_frame(fr2, 64, 48)
+    t6a = (r_init == 0.0 and r_block > 0.05 and r_small == 0.0)
+    print("  [6a] motion detector: init=%.2f block=%.2f small-shift=%.2f -> %s"
+          % (r_init, r_block, r_small, "PASS" if t6a else "FAIL"))
+    ok = ok and t6a
+
+    # 6b) 状态机：ratio>=5% 触发 -> 持续 -> 连续无变动 16s(>15) 结束
+    events_m = []
+    Ck.t = 5000.0
+    smm = MotionEventState(0.05, 0.02, 15, 3,
+                           now_fn=Ck(), log=lambda m: None, cam="t")
+
+    def feedm(r, n=1):
+        for _ in range(n):
+            events_m.extend(smm.on_motion(r))
+            Ck.advance(1.0)
+
+    feedm(0.0, 3)                                   # IDLE 预热
+    feedm(0.08, 1)                                  # IDLE -> RECORDING
+    feedm(0.08, 5)                                  # 保持
+    feedm(0.01, 10)                                 # WAITING（<2% 计无变动），
+                                                    # 10s < 15s 不结束
+    feedm(0.08, 1)                                  # 重置
+    feedm(0.0, 16)                                  # 16s > 15s -> stop
+    t6b = (len(events_m) == 2
+           and events_m[0][0] == "start_rec"
+           and events_m[1] == ("stop_rec", "clear")
+           and smm.state == ST_IDLE)
+    print("  [6b] motion state machine cycle: %s -> %s"
+          % ([a for a, _ in events_m], "PASS" if t6b else "FAIL"))
+    ok = ok and t6b
+
+    # 6c) 人员告警状态机（独立于录像）：人出现发 start、持续无人 16s 发 end
+    events_p = []
+    Ck.t = 6000.0
+    pam = PersonAlertState(15, now_fn=Ck(), log=lambda m: None, cam="t")
+
+    def feedp(has, n=1):
+        for _ in range(n):
+            events_p.extend(pam.on_detection(has))
+            Ck.advance(1.0)
+
+    feedp(True, 1)
+    feedp(False, 16)
+    t6c = (events_p == [("person_start", events_p[0][1]),
+                        ("person_end", events_p[1][1])]
+           and pam.state == PA_NONE)
+    print("  [6c] person-alert state machine: %s -> %s"
+          % ([a for a, _ in events_p], "PASS" if t6c else "FAIL"))
+    ok = ok and t6c
 
 
     print("SELFTEST %s" % ("OK" if ok else "FAILED"))
