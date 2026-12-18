@@ -48,19 +48,22 @@ pipeline:
     fps: 30                             # 时间戳基准（录像 -framerate）
     profile: high                       # High profile 100 + CABAC + trans8x8（MPP 1.4.0 实测配置）
 detector:
-  # 后端标记（2026-12-11 起，NPU 复测通过后的切换开关，见 main.resolve_model）：
-  #   backend: rknn -> 跑 NPU（.rknn）；backend: onnx -> 跑 CPU（.onnx）
-  #   缺省/auto：直接用 model 键、按扩展名选后端（旧行为）。
+  # 后端标记（见 main.resolve_model）：
+  #   backend: onnx -> CPU 推理（.onnx，ONNX Runtime；**默认**，2026-12-18 起）
+  #   backend: rknn -> NPU 推理（.rknn，RK1808；可选加速路径）
+  #   缺省/auto：直接用 model 键、按扩展名选后端。
   # 模型路径优先取 models.<backend>，无 models 段回退 model 键
   # （扩展名须与 backend 一致，否则启动 FATAL）。切后端 = 改 backend 一行 + 重启 detector。
   # CPU 路径不记 NPU hang state（live.py is_npu 门控），npu_reboot_threshold
-  # 对 CPU 后端无效，保留为 NPU 路径的保护。
-  backend: rknn
+  # 对 CPU 后端无效（建议 999 兜底），保留为 NPU 路径的保护。
+  # CPU 性能（A72x2+A53x4，2026-12-11 实测）：~360ms/帧 -> 2-5fps 自节流内
+  # ~2.7fps，满足 PRD 抽帧检测要求（事件触发 + no-person timeout，无需逐帧）。
+  backend: onnx
   models:
-    rknn: /opt/petrel/models/yolov5n_640x480.rknn
     onnx: /opt/petrel/models/yolov5n_640x480_sim.onnx
+    rknn: /opt/petrel/models/yolov5n_640x480.rknn
   # 单键模型（backend=auto 或无 models 段时生效）
-  model: /opt/petrel/models/yolov5n_640x480.rknn
+  model: /opt/petrel/models/yolov5n_640x480_sim.onnx
   # 检测帧：pipe 侧 RGA 缓存的 clean 640×480 NV12（与视频同分辨率，无 letterbox）；
   # 640×480 视频目标下坐标恒等映射（P2 时代 ×1.6 映射回 1024×768 已作废）
   input_width: 640
@@ -98,8 +101,11 @@ detector:
   # 看门狗，两相机共享计数）判定 NPU 驱动不自愈 -> sudo reboot 整机（进程级
   # 重启救不了挂死的 npu_transfer_proxy）。
   # 注意：.onnx CPU 后端经 live.py is_npu 门控**永不**记录 NPU hang state，
-  # 此阈值对 CPU 后端无效；保留 3 为 NPU 硬件恢复/换 .rknn 后的保护。
-  npu_reboot_threshold: 3
+  # 此阈值对 CPU 后端无效；默认 999（兜底关闭自动重启），切回 backend: rknn
+  # 时改回 3，作为 NPU 硬件恢复/换 .rknn 后的保护。
+  npu_reboot_threshold: 999             # 默认后端 onnx(CPU) 不记 NPU hang（is_npu 门控），
+                                        # 999 = 兜底关闭整机自动重启；切回 backend: rknn
+                                        # 时改回 3（P8.8：3 次/300s 判定 NPU 不自愈 -> reboot）
   npu_reboot_window_sec: 300            # P8.8: 判定窗口秒数；成功的 init 不计数，旧 hang
                                         # 自然老出窗口 -> 偶发抖动不误触发
                                         # -> ntfy 告警 + 进程 exit(1) 由 systemd 重启

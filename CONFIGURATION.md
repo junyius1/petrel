@@ -67,7 +67,16 @@ pipeline:
 
 ```yaml
 detector:
-  model: /opt/petrel/models/yolov5n_640x480.rknn
+  # 后端标记（见 main.resolve_model）：backend: onnx -> CPU（.onnx，**默认**）；
+  # backend: rknn -> NPU（.rknn，可选）。模型优先取 models.<backend>，
+  # 无 models 段回退 model 键（扩展名须与 backend 一致，否则 FATAL）。
+  # 切后端 = 改 backend 一行 + 重启 detector。
+  backend: onnx
+  models:
+    onnx: /opt/petrel/models/yolov5n_640x480_sim.onnx
+    rknn: /opt/petrel/models/yolov5n_640x480.rknn
+  # 单键模型（backend=auto 或无 models 段时生效）
+  model: /opt/petrel/models/yolov5n_640x480_sim.onnx
   input_width: 640
   input_height: 480                 # 检测帧 = pipe 缓存的 clean NV12，与视频同分辨率
                                     # → 坐标恒等映射（无 letterbox/缩放）
@@ -87,8 +96,14 @@ detector:
     nir:
       zones:
         - [590, 360, 640, 480]      # NIR 标定排除区（右下角）。换安装位置需重新标定
-  poll_interval_ms: 250             # 检测拉帧间隔（2–5 fps 自节流；NPU ~13ms，瓶颈在
-                                    # py3.6/numpy1.13 CPU 后处理 ~250ms 端到端）
+  poll_interval_ms: 250             # 检测拉帧间隔（2–5 fps 自节流）。onnx(CPU)：
+                                    # ~360ms/帧 -> ~2.7fps；rknn(NPU)：~13ms，瓶颈在
+                                    # py3.6/numpy1.13 CPU 后处理 ~250ms 端到端
+  # NPU hang 自动重启（P8.8，仅 rknn/NPU 路径生效）：窗口内累计 >= 此值的 NPU hang
+  # （init/infer 看门狗，两相机共享）-> sudo reboot。onnx(CPU) 后端不记 NPU hang
+  # （live.py is_npu 门控），默认 999 兜底关闭；切回 backend: rknn 时改回 3。
+  npu_reboot_threshold: 999
+  npu_reboot_window_sec: 300
   npu:
     transfer_proxy_socket: /dev/socket/ntb
     rpath: /usr/lib

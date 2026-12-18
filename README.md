@@ -1,11 +1,12 @@
 # Petrel NVR V1
 
-RK3399Pro 边缘 NVR：双路 USB 摄像头（RGB + NIR）稳定采集，RK1808 NPU 实时
-YOLOv5n 人体检测，自动产出**带检测框**的人物事件录像，事务式上传 NAS
+RK3399Pro 边缘 NVR：双路 USB 摄像头（RGB + NIR）稳定采集，YOLOv5n 实时
+人体检测（**默认 ONNX Runtime CPU 推理**，可选 RK1808 NPU/RKNN 加速），
+自动产出**带检测框**的人物事件录像，事务式上传 NAS
 （SMB，完整性校验后才删本地），ntfy 推送手机告警。
 
-**项目成功标准（PRD §15）**：两路摄像头稳定采集，RK3399Pro NPU 实时检测
-人体，自动生成带检测框的事件录像，可靠上传 NAS，并通过 ntfy 推送告警。
+**项目成功标准（PRD §15）**：两路摄像头稳定采集，实时检测人体
+（ONNX CPU 默认 / NPU 可选），自动生成带检测框的事件录像，可靠上传 NAS，并通过 ntfy 推送告警。
 **V1 验收 A01–A15 全部通过**（见 `docs/P1_..P6_ACCEPTANCE.md` 与
 `TEST_REPORT.md`）。
 
@@ -13,7 +14,7 @@ YOLOv5n 人体检测，自动产出**带检测框**的人物事件录像，事�
 
 ```
 RGB 摄像头 ─▶ petrel-pipe(rgb) ──UDS──▶ petrel-detector(rgb) ─▶ ntfy
-             (V4L2→MPP硬解→RGA绿框→MPP硬编→frag MP4)   (RKNN推理+事件状态机+自动录像)
+             (V4L2→MPP硬解→RGA绿框→MPP硬编→frag MP4)   (ONNX CPU推理+事件状态机+自动录像)
 NIR 摄像头 ─▶ petrel-pipe(nir) ──UDS──▶ petrel-detector(nir)
                                           │
 recs/**.mp4 ◀────────────────────────────┘ (事件录像, 绿框已烧录)
@@ -47,7 +48,7 @@ common/    proto.{h,py}(UDS 协议) / cred.py / ntfy_client.py / pipe_client.py
 config/    config.example.yaml
 deploy/    systemd/*.service (pipe×2, detector×2, ctrl)
 src/pipe/  C 源码（V4L2 采集 / MPP+RGA 管线 / recorder / UDS 服务端, cmake）
-src/detector/  live.py(事件状态机+推理) main.py(NPU 封装) rknn_bind.py decode_yolo.py
+src/detector/  live.py(事件状态机+推理) main.py(推理封装) onnx_bind.py(CPU) rknn_bind.py(NPU) decode_yolo.py
 src/ctrl/  main.py(同步队列+监控) smb_sync.py(smbclient 封装)
 scripts/   convert_yolov5n_rknn.py / hwprobe / hwtest（硬件探针, 仅开发用）
 ```

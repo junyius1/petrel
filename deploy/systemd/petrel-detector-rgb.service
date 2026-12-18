@@ -1,5 +1,5 @@
 [Unit]
-Description=Petrel NVR — live person detector + event recorder (RGB, RKNN/NPU)
+Description=Petrel NVR — live person detector + event recorder (RGB, ONNX CPU default / RKNN NPU optional)
 Documentation=file:/opt/petrel/ARCHITECTURE.md
 Wants=npu-S11.service petrel-pipe-rgb.service petrel-time-sync.service
 After=network.target local-fs.target npu-S11.service petrel-pipe-rgb.service petrel-time-sync.service

@@ -1,10 +1,12 @@
 # Petrel NVR V1 — 系统架构
 
 **设备**：Firefly RK3399Pro AIO（aarch64 / Ubuntu 18.04.5 / 内核 4.4.194）
-+ RK1808 NPU（PCIe，RKNN 1.7.5）+ 两路 USB 摄像头（RGB EP17WD / NIR EP17LM）。
++ 两路 USB 摄像头（RGB EP17WD / NIR EP17LM）。推理后端（2026-12-18 起默认
+ONNX Runtime CPU；RK1808 NPU/RKNN 1.7.5 为可选加速路径，`detector.backend`
+切换，见 CONFIGURATION.md）。
 
-**成功标准（PRD §15）**：双路稳定采集，NPU 实时 person 检测，自动产出带检测
-框的事件录像，可靠上传 NAS，ntfy 推送告警。
+**成功标准（PRD §15）**：双路稳定采集，实时 person 检测（ONNX CPU 默认 /
+NPU 可选），自动产出带检测框的事件录像，可靠上传 NAS，ntfy 推送告警。
 
 ---
 
@@ -23,7 +25,7 @@
   ┌───────────────────────────┐     UDS      ┌───────────────────────────┐
   │ petrel-detector --cam rgb │ ────────────▶│ petrel-pipe (rgb)         │
   │  (Python, live.py)        │  req_frame / │   拉帧/画框/启停录像      │
-  │  RKNN 推理 + 事件状态机    │  set_boxes / │                          │
+  │  推理(ONNX CPU/NPU)+事件状态机│  set_boxes / │                          │
   │  start/stop_rec + ntfy    │  start/stop  │                          │
   └───────────────────────────┘              └───────────────────────────┘
   ┌───────────────────────────┐     UDS      ┌───────────────────────────┐
@@ -55,7 +57,7 @@
 | 单元 | 语言 | 源码 | 职责 |
 |---|---|---|---|
 | petrel-pipe ×2 | C99 | `src/pipe/` | 采集/画框/编码/录像 + UDS 服务端 |
-| petrel-detector ×2 | Py3.6 | `src/detector/live.py` | NPU 推理 + 人物事件状态机 + start/stop_rec + 事件 ntfy |
+| petrel-detector ×2 | Py3.6 | `src/detector/live.py` | 推理（ONNX CPU 默认 / RKNN NPU 可选）+ 人物事件状态机 + start/stop_rec + 事件 ntfy |
 | petrel-ctrl ×1 | Py3.6 | `src/ctrl/main.py` | NAS 同步队列 + 存储监控 + 系统 ntfy |
 | petrel-rtsp ×1 | C99 | `src/rtsp/` | 双路 UDS 拉帧 → RGA 拼 640×960 → MPP 硬编 → 自实现 RTSP 推流 + stats UDS |
 
@@ -82,7 +84,7 @@ V4L2 MJPG 640×480@30 (by-id, AEP=0 每次 open 下发)
 ```
 pipe.request_frame(640×480 NV12)          ← UDS
   → nv12_to_rgb (numpy 向量化, BT.601 limited, **int32**)
-  → RKNN 推理 (RK1808, ~13ms) + decode_yolo (numpy NMS, person=cls0)
+  → 推理 (ONNX CPU 默认 ~360ms/帧 → ~2.7fps；RKNN NPU 可选 ~13ms) + decode_yolo (numpy NMS, person=cls0)
   → to_video(640,480,640,480 恒等) + clamp_boxes
       (+ box_filter：zones 排除区 / min_area / min_wh / max_wh, 按相机配置)
   → pipe.set_boxes(boxes, ttl=2000ms)     ← 绿框烧入录像
@@ -189,7 +191,8 @@ ctrl 启动时合并：凭据**只填充** config 缺省字段，config 显式�
   bin/petrel-pipe                 # C 构建产物（cmake）
   src/{detector,ctrl,pipe}/       # Python 源码（C 源码留仓库）
   common/{proto.py,cred.py,ntfy_client.py,pipe_client.py}
-  models/yolov5n_640x480.rknn     # SHA256 见 docs/MODEL_PROVENANCE.md
+  models/yolov5n_640x480_sim.onnx # 默认 ONNX CPU 后端（SHA256 见 docs/MODEL_PROVENANCE.md）
+  models/yolov5n_640x480.rknn     # 可选 RKNN NPU 后端（backend: rknn 时用）
   config/config.local.yaml
   credentials.local.yaml          # 600
   data/{recordings,state,logs}

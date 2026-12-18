@@ -1,9 +1,27 @@
-# 模型溯源 —— yolov5n_640x480.rknn
+# 模型溯源 —— yolov5n_640x480_sim.onnx（默认）/ yolov5n_640x480.rknn（可选）
 
-P2 决策（D6）：`.rknn` 产物**不入 git**（`.gitignore` 已忽略 `*.rknn`）。本文件记录完整溯源，
-保证模型可从「权重 + 转换脚本」复现。
+P2 决策（D6）：模型产物**不入 git**（`.gitignore` 已忽略 `*.rknn` / `*.onnx`）。本文件记录
+完整溯源，保证模型可从「权重 + 转换脚本」复现。
+
+**2026-12-18 起默认推理后端 = ONNX Runtime CPU（`.onnx`）**；`.rknn`（RK1808 NPU）为可选
+加速路径（`detector.backend: rknn` 切换）。两模型同源（下表同权重/同输入口径）。
 
 ## 产物
+
+### A. `yolov5n_640x480_sim.onnx`（**默认**，CPU 后端）
+
+| 项 | 值 |
+|---|---|
+| 文件名 | `yolov5n_640x480_sim.onnx` |
+| 大小 | 7497696 字节（~7.2 MB） |
+| SHA256 | `7c84a61cebefde687939e12dcabdc923716a23f347d403f87a6af31e409f580e` |
+| 输入 | `(1, 3, 480, 640)` NCHW float32，0-1（`onnx_bind` 前处理：RGB→NCHW→/255） |
+| 输出 | 3 个 float32 raw 卷积张量 d0/d1/d2，各 `(1, 255, gy, gx)`（NMS 外置） |
+| 来源 | 转换链步骤 1 的 `onnxsim.simplify()` 产物（`_sim` = 形状标注已传播），即步骤 2 喂给 `rknn.load_onnx` 的同一文件——与 `.rknn` **同源同口径** |
+| 精度验证 | 2026-12-11 金标准：ONNX raw 卷积输出 vs yolov5 pytorch 参考 max\|diff\| < 2e-5；设备端真人过场 RGB/NIR 均检出 person（INCIDENT_NPU_FAILURE §4） |
+| 性能（设备） | A72×2+A53×4，intra_op=2：~360ms/帧 → ~2.7fps（onnxruntime 1.10.0 cp36） |
+
+### B. `yolov5n_640x480.rknn`（可选，NPU 后端）
 
 | 项 | 值 |
 |---|---|
@@ -69,13 +87,21 @@ P2 决策（D6）：`.rknn` 产物**不入 git**（`.gitignore` 已忽略 `*.rkn
 - 校准集**不入 git**（设备实拍，来源 = 本设备 EP17WD RGB / EP17LM NIR，1024×768 MJPG 降采样
   640×480）。
 
-## 设备端推理（无 ONNX Runtime）
+## 设备端推理
 
-- 设备只装 `librknn_api.so`（RKNN **1.7.5**，rknnlite wheel 自带 / `/usr/lib`）+ RK1808 NPU。
-- 绑定 = `src/detector/rknn_bind.py`（**纯 ctypes**，零第三方依赖）—— 因设备 `import rknnlite`
-  失败（缺 `ruamel.yaml`，py3.6 源码编译失败），走纯 ctypes 路线（D3 备选）。
-- 后处理 = `src/detector/decode_yolo.py`（纯 numpy NMS + person 过滤，设备 py3.6 / numpy 1.13.3）。
-- **板上无任何 onnxruntime 库**（`find / -name libonnxruntime*` = 0）—— 纯 RKNN 推理。
+- **默认（`backend: onnx`）**：onnxruntime **1.10.0**（aarch64 cp36，firefly user site；
+  1.11+ 无 cp36 aarch64 构建）+ 源码编译 numpy（不链 OpenBLAS——预编译轮子内嵌 OpenBLAS
+  含 A53 非法指令 dotprod，import 即 SIGILL；板上 CPU=2xA72+4xA53 无 dotprod）。
+  绑定 = `src/detector/onnx_bind.py`（intra_op=2 / inter_op=1，不绑核）。
+- **可选（`backend: rknn`）**：`librknn_api.so`（RKNN **1.7.5**，rknnlite wheel 自带 /
+  `/usr/lib`）+ RK1808 NPU。绑定 = `src/detector/rknn_bind.py`（**纯 ctypes**，零第三方
+  依赖）—— 因设备 `import rknnlite` 失败（缺 `ruamel.yaml`，py3.6 源码编译失败），走纯
+  ctypes 路线（D3 备选）。
+- 后处理（两后端共用）= `src/detector/decode_yolo.py`（纯 numpy NMS + person 过滤，设备
+  py3.6 / numpy 1.13.3）。
+- 注：P2 时代板上无 onnxruntime（纯 RKNN 路线）；2026-12-11 NPU 硬件故障降级时已安装
+  onnxruntime cp36 轮子（见 `docs/INCIDENT_NPU_FAILURE_2026-12-11.md`），2026-12-18 起
+  成为默认后端。整机重刷固件后需重装（deploy.sh 有 libonnxruntime 软检查告警）。
 
 ## 关键 RKNN 1.x 约定（设备端踩坑记录）
 

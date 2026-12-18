@@ -5,7 +5,7 @@
 # 用法:
 #   ./deploy.sh --host firefly@192.168.31.208          # 远程部署（开发机执行）
 #   ./deploy.sh --local                                 # 在设备上就地部署当前源码树
-#   ./deploy.sh --host ... --model /path/x.rknn         # 指定 .rknn
+#   ./deploy.sh --host ... --model /path/x.onnx        # 指定 .onnx（默认后端）
 #   ./deploy.sh --host ... --creds /path/credentials.local.yaml
 #   ./deploy.sh --local --stop                          # 停止并禁用全部服务（保留数据）
 #
@@ -14,7 +14,7 @@
 #   src/{common,detector,ctrl}/  common/  源码
 #   config/config.local.yaml     运行配置（首启从 example 生成，不覆盖现场调参）
 #   credentials.local.yaml       秘密（600；--creds 提供或设备已有）
-#   models/yolov5n_640x480.rknn
+#   models/yolov5n_640x480_sim.onnx（默认，CPU 后端）+ yolov5n_640x480.rknn（可选，NPU 后端）
 #   data/{recordings,state,logs}
 #
 # 幂等可重复；systemd 单元 Restart=always；不删除数据目录。
@@ -86,7 +86,10 @@ run "command -v python3 >/dev/null || { echo '缺 python3'; exit 1; }"
 # firefly 用户 rknnlite site-packages（rknn_bind 有 4 路硬编码候选含该路径，
 # 实测可加载）；原硬检查会误杀部署，降为告警。
 run "ls /usr/lib/librknn_api.so >/dev/null 2>&1 || $SUDO find / -name 'librknn_api.so' -not -path '/proc/*' 2>/dev/null | grep -q . || echo '警告: 未找到 librknn_api.so（detector 将尝试 rknnlite site-packages 候选路径）'"
-run "systemctl is-active npu-S11 >/dev/null 2>&1 || { echo 'npu-S11 未激活（RK1808 不可用）'; exit 1; }"
+# NPU 前置（2026-12-18 起 ONNX/CPU 为默认后端，NPU 可选）：npu-S11 未激活不再阻断
+# 部署（仅 backend: rknn 才需要 NPU），降为告警；onnxruntime 软检查（默认后端依赖）。
+run "systemctl is-active npu-S11 >/dev/null 2>&1 || echo '提示: npu-S11 未激活（RK1808 不可用；默认 onnx 后端不受影响，backend: rknn 需要 NPU）'"
+run "$SUDO find / -name 'libonnxruntime*' -not -path '/proc/*' 2>/dev/null | grep -q . || echo '警告: 未找到 libonnxruntime（默认 onnx 后端不可用，detector 将 init 失败退出；需安装 onnxruntime aarch64 cp36）'"
 run "ls /dev/v4l/by-id/usb-C-ASPIRE_EP17WD_RGB_*-video-index0 >/dev/null 2>&1 || { echo 'RGB by-id 缺失'; exit 1; }"
 run "ls /dev/v4l/by-id/usb-C-ASPIRE_EP17LM_NIR_*-video-index0 >/dev/null 2>&1 || { echo 'NIR by-id 缺失'; exit 1; }"
 echo "    前置 OK"
@@ -127,17 +130,29 @@ run "S=/tmp/petrel-deploy-src
 echo "    源码已安装（config.local.yaml 首启生成，已存在则保留）"
 
 # ---------------------------------------------------------------- [4] 模型
+# 2026-12-18：默认后端 onnx(CPU)，.onnx 为主模型；.rknn 可选（backend: rknn 加速路径）。
 echo "==> [4/6] 安装模型"
-if [ -n "$MODEL" ]; then
-  put_file "$MODEL" "$INSTALL/models/yolov5n_640x480.rknn"
-elif [ -f "$ROOT/models/yolov5n_640x480.rknn" ]; then
-  put_file "$ROOT/models/yolov5n_640x480.rknn" "$INSTALL/models/yolov5n_640x480.rknn"
+ONNX_NAME=$(basename "$MODEL" 2>/dev/null)
+case "$ONNX_NAME" in
+  *.onnx) ;;
+  *.rknn) ONNX_NAME=""; RKNN_ONLY=1 ;;
+  *) ONNX_NAME=""; RKNN_ONLY=1 ;;
+esac
+# .onnx（默认后端；--model 显式给 .rknn 时跳过，设备需 backend: rknn）
+if [ "${RKNN_ONLY:-0}" = "1" ]; then
+  echo "    （--model 指定 .rknn：跳过 .onnx，设备 config 需 backend: rknn）"
+elif [ -n "$ONNX_NAME" ] && [ -f "$MODEL" ]; then
+  put_file "$MODEL" "$INSTALL/models/$ONNX_NAME"
+elif [ -f "$ROOT/models/yolov5n_640x480_sim.onnx" ]; then
+  put_file "$ROOT/models/yolov5n_640x480_sim.onnx" "$INSTALL/models/yolov5n_640x480_sim.onnx"
+elif run "test -f $INSTALL/models/yolov5n_640x480_sim.onnx"; then
+  echo "    使用设备已有 .onnx"
 else
-  if run "test -f $INSTALL/models/yolov5n_640x480.rknn"; then
-    echo "    使用设备已有模型"
-  else
-    echo "错误：找不到 .rknn（--model 指定 / 放 models/yolov5n_640x480.rknn / 设备已有）"; exit 1
-  fi
+  echo "错误：找不到 .onnx（默认后端）—— --model 指定 / 放 models/yolov5n_640x480_sim.onnx / 设备已有"; exit 1
+fi
+# .rknn（可选，NPU 加速路径；缺失不阻断）
+if [ "${RKNN_ONLY:-0}" != "1" ] && [ -f "$ROOT/models/yolov5n_640x480.rknn" ]; then
+  put_file "$ROOT/models/yolov5n_640x480.rknn" "$INSTALL/models/yolov5n_640x480.rknn"
 fi
 
 # ---------------------------------------------------------------- [5] 凭据

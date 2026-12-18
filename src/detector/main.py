@@ -300,7 +300,7 @@ def run_frames(det, npz_paths, dst_w, dst_h, cfgd):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="petrel-detector (RKNN/NPU person detector)")
+    ap = argparse.ArgumentParser(description="petrel-detector (ONNX CPU / RKNN NPU person detector)")
     ap.add_argument("--config", default=None, help="config.local.yaml 路径")
     ap.add_argument("--model", default=None, help="覆盖 config 的 .rknn 路径")
     ap.add_argument("--frames", nargs="*", default=None,
