@@ -957,11 +957,16 @@ static int rtsp_url_path_mismatch(const char *url) {
     const char *auth = strstr(url, "://");
     const char *p = auth ? auth + 3 : url;
     const char *slash = strchr(p, '/');
-    if (slash == NULL || *slash == 0) return 0;    /* 无 path = 默认流，放行 */
+    /* 无 path / 裸 "/"（客户端常自动补尾斜杠，如 rtsp://ip:8554/）= 默认流，放行 */
+    if (slash == NULL || *slash == 0 || slash[1] == 0) return 0;
     if (strcmp(slash, g_cfg.path) == 0) return 0;  /* 精确流 URL */
     size_t pl = strlen(g_cfg.path);
     if (strncmp(slash, g_cfg.path, pl) == 0 && slash[pl] == '/')
         return 0;                                  /* track 子路径（SETUP） */
+    /* 默认流会话（DESCRIBE rtsp://ip:8554 或 .../）：SETUP URL = /track1
+     * （本服务单轨，SDP a=control 恒为 track1） */
+    if (strcmp(slash, "/track1") == 0)
+        return 0;
     return 1;
 }
 
