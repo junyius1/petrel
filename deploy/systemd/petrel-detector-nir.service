@@ -1,8 +1,8 @@
 [Unit]
 Description=Petrel NVR — live person detector + event recorder (NIR, ONNX CPU default / RKNN NPU optional)
 Documentation=file:/opt/petrel/ARCHITECTURE.md
-Wants=npu-S11.service petrel-pipe-nir.service petrel-time-sync.service
-After=network.target local-fs.target npu-S11.service petrel-pipe-nir.service petrel-time-sync.service
+Wants=petrel-pipe-nir.service petrel-time-sync.service
+After=network.target local-fs.target petrel-pipe-nir.service petrel-time-sync.service
 # 每相机一个自治进程（P4）：request_frame -> RKNN -> set_boxes -> 人物事件
 # 状态机（IDLE/RECORDING/WAITING_FOR_CLEAR/FINALIZING）-> start/stop_rec。
 # 两路完全独立：NIR 检测/事件/录像不依赖 RGB。

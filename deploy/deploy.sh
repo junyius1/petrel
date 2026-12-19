@@ -67,7 +67,7 @@ srun() {
 
 # ---------------------------------------------------------------- 停止/卸载
 if [ "$ACTION" = "stop" ]; then
-  for u in petrel-ctrl petrel-detector-nir petrel-detector-rgb petrel-pipe-nir petrel-pipe-rgb petrel-ntfy petrel-rtsp petrel-npu-watchdog; do
+  for u in petrel-ctrl petrel-detector-nir petrel-detector-rgb petrel-pipe-nir petrel-pipe-rgb petrel-ntfy petrel-rtsp; do
     run "systemctl disable --now $u 2>/dev/null || true"
   done
   echo "已停止并禁用全部 petrel 服务（数据保留在 $INSTALL/data）"
@@ -198,21 +198,29 @@ fi
 run "id ntfy >/dev/null 2>&1 || $SUDO useradd -r -s /usr/sbin/nologin -d /var/lib/ntfy -m ntfy"
 
 # systemd 单元
-for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp petrel-npu-watchdog; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp; do
   if [ "$LOCAL" -eq 1 ]; then
     cp "/tmp/petrel-deploy-src/deploy/systemd/$u.service" "/etc/systemd/system/$u.service"
   else
     scp "$ROOT/deploy/systemd/$u.service" "$HOST:/etc/systemd/system/$u.service"
   fi
 done
+# NPU 持久隔离（2026-12-20 起，生产固定 ONNX/CPU 后端，NPU 不加载）：
+#   - mask vendor npu-S11：开机不刷 RK1808 固件、不拉起 npu_transfer_proxy
+#   - 移除并 mask petrel-npu-watchdog：该 unit 会 re-flash/拉起 NPU 进程，与隔离目标冲突
+# 幂等，可重复执行。恢复 NPU 支持见 deploy/systemd/petrel-npu-watchdog.service.masked 注释。
+srun "systemctl mask npu-S11"
+srun "systemctl disable --now petrel-npu-watchdog 2>/dev/null || true"
+srun "rm -f /etc/systemd/system/petrel-npu-watchdog.service"
+srun "systemctl mask petrel-npu-watchdog"
 run "systemctl daemon-reload"
-for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp petrel-npu-watchdog; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp; do
   run "systemctl enable $u"
 done
 # /run/petrel（tmpfs）由 pipe main.c / ctrl smb_sync 以 firefly 身份自建（P9：
 # 单位不带 RuntimeDirectory，避免 systemd 在 stop 时清目录殃及在跑的 socket）
 run "mkdir -p /run/petrel 2>/dev/null || true"
-for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp petrel-npu-watchdog; do
+for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp; do
   run "systemctl restart $u"
 done
 sleep 3

@@ -1,0 +1,13 @@
+# 本 unit 已废弃（2026-12-20）：NPU 持久隔离决定后不再部署。
+#
+# 背景：NPU (RK1808) 长期隔离，生产推理固定 ONNX/CPU 后端，不依赖 NPU。
+# vendor npu-S11.service 与 petrel-npu-watchdog 都会在设备重启后重新拉起
+# NPU 进程（npu-init / npu_transfer_proxy），与隔离目标冲突。
+#
+# 部署行为（见 deploy/deploy.sh 的 NPU 隔离段）：
+#   - 不安装/不 enable 本 unit
+#   - 若设备上存在 /etc/systemd/system/petrel-npu-watchdog.service 则移除
+#   - 执行 systemctl mask petrel-npu-watchdog（与 mask npu-S11 同段幂等执行）
+#
+# 恢复 NPU 支持时需：mask 解除 + 重新部署本 unit + 恢复各 petrel unit 的
+# Wants=npu-S11.service 依赖（参考 git 历史）。
