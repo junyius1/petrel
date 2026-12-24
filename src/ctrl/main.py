@@ -355,6 +355,10 @@ class SyncService(object):
                     "同步任务丢失（本地+远端皆无）: %s" % t["remote_path"])
                 self.q.set_state(t["id"], SQ_LOST,
                                  error="local+remote missing")
+                # 2026-12-24 清理漏洞修复：LOST 任务（本地被删/丢失）同样要清
+                # live/ 里的进行中镜像——此前只有 SYNCED 路径清，LOST 的 part
+                # 永久残留（9.7GB 事件 151920Z 实证）。best-effort。
+                self._cleanup_live_mirror(t)
                 return True
             # 重算本地 sha（防文件被改动/损坏）
             try:
@@ -455,12 +459,14 @@ class SyncService(object):
         录的 518MB 文件抽帧正常），NAS 侧即可回看正在发生的事件。
         - 整包重拷（smbclient 无断点续传），仅当文件自上次镜像**增长**且
           距上次 >= interval 才拷；put 直接覆盖 xxx.part.mp4（smbclient
-          put 覆盖写，2026-12-09 连续多周期实测）。P8.6r1 用户要求：不留
-          .tmp 暂存名，live/ 目录只出现 xxx.part.mp4。put 中断留截断 part
+          put 覆盖写，2026-12-09 连续多周期实测）。put 中断留截断 part
           由下周期重拷自愈（fMP4 已完成片段仍可播，尾段至多花屏）。
         - 纯旁路：不删/不改本地、不进主同步队列、失败只记日志下周期再来。
         - 写者（pipe）与拷贝者并发：拷的是增长中的文件，尾部可能有未写完的
           片段；fMP4 已完成的片段仍可播，尾部至多花屏——live 预览可接受。
+        - 2026-12-24 起 live/ **只存进行中的 .part.mp4**（终稿不再镜像进
+          live/，见 _cleanup_live_mirror 头注）；每周期附带兜底扫描删无主
+          part 与历史终稿残留（见下方 active 集合逻辑）。
         """
         if not self.ctrl.get("live_mirror_enabled", False):
             return
@@ -472,6 +478,49 @@ class SyncService(object):
         for k in list(self._mirror_state.keys()):
             if not os.path.exists(k):
                 del self._mirror_state[k]
+        # 兜底扫描（2026-12-24 清理漏洞修复）：live/ 里的 .part.mp4 必须对应
+        # 本地**正在录**的 .incomplete；本地已无（finalize/删除/LOST/手动删）
+        # 则删远端 part。覆盖所有非 SYNCED 路径——此前 part 清理只挂在
+        # SYNCED 上，LOST/手动删除的事件 part 永久残留（151920Z 9.7GB 实证）。
+        # 每周期一次目录列表，目录小（每 cam/date 几个 part），开销可忽略。
+        active = set()
+        for _f in glob.glob(os.path.join(self.rec_dir, "*", "*",
+                                         "*.mp4.incomplete")):
+            _cam = os.path.basename(os.path.dirname(os.path.dirname(_f)))
+            _date = os.path.basename(os.path.dirname(_f))
+            _stem = os.path.basename(_f)[:-len(".mp4.incomplete")]
+            active.add((_cam, _date, _stem + ".part.mp4"))
+        try:
+            for _cam in ("rgb", "nir"):
+                _lcam = "%s/%s/%s" % (
+                    self.nas.get("target_dir", "petrel"),
+                    self.ctrl.get("live_mirror_subdir", "live"), _cam)
+                # 日期目录以**远端**为准（本地目录已删但远端残留的也要清）
+                _dates = self.smb.listdir(_lcam)
+                if _dates is None:
+                    continue
+                for _date in _dates:
+                    if not _date or _date.startswith("."):
+                        continue
+                    _lsub = _lcam + "/" + _date
+                    entries = self.smb.listdir(_lsub)
+                    if not entries:
+                        continue
+                    for _name in entries:
+                        if _name.startswith("."):
+                            continue
+                        if _name.endswith(".mp4") and not _name.endswith(
+                                ".part.mp4"):
+                            # 终稿形态（P8.6r1 历史残留）：live/ 不再保留终稿
+                            self.smb.delete(_lsub + "/" + _name)
+                            self.log("live 历史终稿残留已删 %s/%s"
+                                     % (_cam + "/" + _date, _name))
+                        elif (_cam, _date, _name) not in active:
+                            self.smb.delete(_lsub + "/" + _name)
+                            self.log("live 无主 part 已删 %s/%s"
+                                     % (_cam + "/" + _date, _name))
+        except Exception as e:
+            self.log("live 兜底扫描失败(忽略) %r" % (e,))
         for f in glob.glob(os.path.join(self.rec_dir, "*", "*",
                                         "*.mp4.incomplete")):
             if not f.endswith(".mp4.incomplete"):
@@ -507,7 +556,13 @@ class SyncService(object):
                      % (stem, size))
 
     def _cleanup_live_mirror(self, t):
-        """终稿 SYNCED 后删 live 镜像（被终稿取代）。best-effort，失败不影响 SYNCED。"""
+        """事件收尾（SYNCED / LOST / 手动删除后对账）删 live 里的进行中镜像。
+        best-effort，失败不影响主状态（残留由 mirror_live 兜底扫描清）。
+
+        2026-12-24 起（用户定案）：live/ **只临时存 .part.mp4**（事件进行
+        中的预览），终稿**不再**写进 live/（推翻 P8.6r1 的"终稿镜像进 live/"
+        ——NAS 容量双倍、且 live/ 与归档目录内容混淆）。终稿只看归档目录
+        nir/、rgb/。live/ 常态应为空。"""
         if not self.ctrl.get("live_mirror_enabled", False):
             return
         try:
@@ -523,19 +578,6 @@ class SyncService(object):
                 self.nas.get("target_dir", "petrel"),
                 self.ctrl.get("live_mirror_subdir", "live"),
                 cam, date)
-            # P8.6r1（2026-12-09 用户要求）：live/ 里完整件去 .part——
-            # 终稿 SYNCED 后把完整终稿写进 live/ 为 xxx.mp4，再删进行中的
-            # xxx.part.mp4（及历史残留形态）。写终稿失败仅 log，不影响
-            # SYNCED（下轮终稿仍在正式目录，live 残留由重试/重启期清）。
-            try:
-                ok, detail = self.smb.put(lp, dirpref + base)
-                if not ok:
-                    self.log("live 终稿写入失败 %s: %s（保留 part 下轮重试）"
-                             % (base, detail))
-                else:
-                    self.log("live 终稿已就绪 %s.mp4" % stem)
-            except Exception as e2:
-                self.log("live 终稿写入异常(忽略) %s: %r" % (base, e2))
             # 删 live 残留（当前 part / 历史 .tmp / 双重扩展 bug 残留）
             removed = []
             for name in (dirpref + stem + ".part.mp4",

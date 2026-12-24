@@ -131,6 +131,22 @@ class SmbClient(object):
                 return (int(m.group(3)), m.group(2) == "D"), "ok"
         return None, "not-found"
 
+    def listdir(self, remote_dir):
+        """ls 目录 -> [条目名]（文件+目录；解析失败/不存在返回 None）。
+        与 stat 同解析（smbclient ls 列: 名字 类型[A/D] 大小 日期）。
+        名字含空格的条目解析会失真——本部署文件名均程序生成、无空格。"""
+        d = remote_dir or ""
+        args, t = self._args("cd %s%s; ls" % (self.rdir, ("/" + d) if d else ""))
+        rc, out = _sh(args, t)
+        if rc != 0:
+            return None
+        names = []
+        for line in out.splitlines():
+            m = re.match(r"^\s*(\S+)\s+([AD])\s+\d+", line)
+            if m:
+                names.append(m.group(1))
+        return names
+
     def rename(self, remote_from, remote_to):
         """原子重命名（同目录）。smbclient rename 不支持跨目录——调用方保证。"""
         args, t = self._args("cd %s; rename %s %s"

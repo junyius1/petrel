@@ -23,6 +23,9 @@ petrel-detector live — P4 起活帧检测 + 事件状态机 + 自动录像
                WAITING_FOR_CLEAR --无变动 >= no_motion_timeout_sec-->
                    stop_rec -> IDLE；事件时长 < min_event_sec 时删除
                    录像文件（防抖触发，PRD event.min_event_sec）
+                   任意录制态 --持续 >= max_event_sec--> stop_rec
+                       (reason=max_duration, 保留文件) -> IDLE 滚动新段
+                       （PRD V1.3 §4.3，防持续活动单文件失控）
       -> NV12 -> RGB（numpy 向量化，BT.601 limited，检测用途色度近似）
       -> YOLO 推理（onnx ~470-590ms CPU / rknn ~13ms NPU）+ person 解码
       -> 坐标映射到视频分辨率 + clamp 到帧内
@@ -310,14 +313,21 @@ class MotionEventState(object):
         [("start_rec", event_id)] / [("stop_rec", reason)] / []
     结束双阈值（PRD §4.2）：ratio < end_thresh 才开始计 no_motion 超时，
     回到 [end_thresh, trigger) 区间只暂停计时（WAITING_FOR_CLEAR），
-    再次 >= trigger 则重置计时。"""
+    再次 >= trigger 则重置计时。
+    max_event_s（PRD V1.3 §4.3，>0 生效）：事件最长时长上限——持续活动场景
+    （motion 长期高于阈值，人/物在画面内不离开）不再产生"永不结束"的单一
+    录像（2026-12-24 实证：15h/9.7GB 孤儿，期间零同步 + 本地盘写满）。
+    到点强制 stop_rec(reason=max_duration，保留文件正常入队同步)；运动仍在
+    则下一帧直接 start 新事件 = 滚动分段，漏帧间隙 <1 个检测间隔。"""
 
     def __init__(self, trigger, end_thresh, no_motion_s, min_event_s,
-                 now_fn, log, cam, confirm_n=1):
+                 now_fn, log, cam, confirm_n=1, max_event_s=0.0):
         self.trigger = float(trigger)
         self.end_thresh = float(end_thresh)
         self.timeout = float(no_motion_s)
         self.min_event = float(min_event_s)
+        # <=0 = 不启用（旧行为，向后兼容）
+        self.max_event = float(max_event_s)
         self.now = now_fn
         self.log = log
         self.cam = cam
@@ -341,6 +351,22 @@ class MotionEventState(object):
     def on_motion(self, ratio):
         now = self.now()
         actions = []
+        # 事件最长时长（V1.3 §4.3）：到点强制收尾。保留文件（reason !=
+        # too_short -> do_actions 不删除），正常入队同步；若运动仍在，
+        # 下一帧 ratio>=trigger 会从 IDLE 直接 start 新事件（滚动分段）。
+        if (self.max_event > 0 and self.state != ST_IDLE
+                and self.rec_start is not None
+                and now - self.rec_start >= self.max_event):
+            dur = now - self.rec_start
+            self.log("MOTION EVENT STOP reason=max_duration (dur=%.0fs >= "
+                     "max_event=%.0fs, ratio=%.1f%%; roll to next segment)"
+                     % (dur, self.max_event, ratio * 100))
+            actions.append(("stop_rec", "max_duration"))
+            self.state = ST_IDLE
+            self.last_motion = None
+            self.rec_start = None
+            self._confirm = 0
+            # 本帧 ratio 继续走下方分支：运动仍在 -> 同帧内直接起新事件
         if ratio >= self.trigger:
             if self.state == ST_IDLE:
                 # V1.3 连续帧确认：累计连续 >= trigger 的帧数，满 confirm_n
@@ -797,6 +823,9 @@ def run_live(cam, cfg_path, stop_evt, log):
     no_motion_s = float(esec.get("no_motion_timeout_sec",
                                  esec.get("no_person_timeout_sec", 15)))
     min_event_s = float(esec.get("min_event_sec", 3))
+    # V1.3 §4.3 事件最长时长（秒）；<=0 不启用。默认 600s=10 分钟：
+    # 持续活动被切成 <=10min 分段逐段同步，杜绝 15h/9.7GB 单文件失控。
+    max_event_s = float(esec.get("max_event_sec", 600))
     no_alert_s = float(esec.get("no_alert_timeout_sec", 15))
     try:
         # 后端标记：backend 取 rknn/onnx 时决定实际跑哪个模型（见 main.resolve_model）
@@ -816,10 +845,11 @@ def run_live(cam, cfg_path, stop_evt, log):
     log("detector live starting cam=%s model=%s conf=%.2f filter=%s "
         "interval=%dms | motion-trigger: trigger=%.1f%% end=%.1f%% "
         "diff>=%d alpha=%.2f ds=%d confirm=%d no_motion_timeout=%.0fs "
-        "min_event=%.0fs | person-alert: no_alert_timeout=%.0fs"
+        "min_event=%.0fs max_event=%.0fs | person-alert: "
+        "no_alert_timeout=%.0fs"
         % (cam, model, conf, bspec, interval_ms, trig * 100, end_thr * 100,
            int(diff_thr), m_alpha, m_ds, confirm_n, no_motion_s, min_event_s,
-           no_alert_s))
+           max_event_s, no_alert_s))
 
     rpath = (dsec.get("npu") or {}).get("rpath") or "/usr/lib"
     # P8.8: NPU hang -> 自动 reboot（阈值/窗口，默认 3 次 / 300s）
@@ -878,7 +908,8 @@ def run_live(cam, cfg_path, stop_evt, log):
     # V1.2：录像 = 像素变动事件状态机；人员告警 = 独立状态机（不再驱动录像）
     # V1.3：confirm_n 连续帧确认（motion.confirm_frames，默认 2）
     sm = MotionEventState(trig, end_thr, no_motion_s, min_event_s,
-                          time.time, log, cam, confirm_n=confirm_n)
+                          time.time, log, cam, confirm_n=confirm_n,
+                          max_event_s=max_event_s)
     alert_sm = PersonAlertState(no_alert_s, time.time, log, cam)
     motion = MotionDetector(diff_thr, m_alpha, m_ds, log)
     client = PipeClient(cam, timeout=5.0)
@@ -1116,6 +1147,7 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
     no_motion_s = float(esec.get("no_motion_timeout_sec",
                                  esec.get("no_person_timeout_sec", 15)))
     min_event_s = float(esec.get("min_event_sec", 3))
+    max_event_s = float(esec.get("max_event_sec", 600))
     no_alert_s = float(esec.get("no_alert_timeout_sec", 15))
     notifier = build_notifier(nsec, log)
     t_ev_start = None
@@ -1128,7 +1160,8 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
                    onnx_threads=dsec.get("onnx_intra_op_threads"))
     clk = VirtualClock(step_s)
     sm = MotionEventState(trig, end_thr, no_motion_s, min_event_s,
-                          clk, log, cam, confirm_n=confirm_n)
+                          clk, log, cam, confirm_n=confirm_n,
+                          max_event_s=max_event_s)
     alert_sm = PersonAlertState(no_alert_s, clk, log, cam)
     motion = MotionDetector(diff_thr, m_alpha, m_ds, log)
     client = PipeClient(cam, timeout=5.0)
@@ -1409,6 +1442,42 @@ def selftest():
     print("  [6b2] motion confirm_n=2: spike-no-trigger + mid-not-reset + "
           "low-reset -> %s" % ("PASS" if t6b2 else "FAIL"))
     ok = ok and t6b2
+
+    # 6b3) V1.3 max_event_s 滚动分段：持续高 motion 不消失时，事件到 max
+    #      时长强制 stop(max_duration，保留文件)，同帧 motion 仍在 -> 立即
+    #      start 新段；不再产生永不结束的单一事件（2026-12-24 15h 失控）。
+    events_x = []
+    Ck.t = 6500.0
+    smx = MotionEventState(0.05, 0.02, 15, 3, now_fn=Ck(),
+                           log=lambda m: None, cam="t", max_event_s=60)
+
+    def feedx(r, n=1):
+        for _ in range(n):
+            events_x.extend(smx.on_motion(r))
+            Ck.advance(1.0)
+
+    feedx(0.0, 3)                 # IDLE 预热
+    feedx(0.08, 1)                # -> RECORDING (rec_start=6503)
+    feedx(0.08, 60)               # 保持；其中 now=6563 时 dur=60s -> 触发
+    n_stop = sum(1 for a, r in events_x if a == "stop_rec" and r == "max_duration")
+    n_start = sum(1 for a, r in events_x if a == "start_rec")
+    t6b3 = (n_stop == 1 and n_start == 2 and smx.state == ST_RECORDING)
+    # max_event 禁用（<=0）时旧行为不变：持续高 motion 永不自动结束
+    events_y = []
+    Ck.t = 6600.0
+    smy = MotionEventState(0.05, 0.02, 15, 3, now_fn=Ck(),
+                           log=lambda m: None, cam="t")
+    for _ in range(200):
+        events_y.extend(smy.on_motion(0.08))
+        Ck.advance(1.0)
+    t6b3 = t6b3 and (sum(1 for a, r in events_y if a == "stop_rec") == 0
+                     and smy.state == ST_RECORDING)
+    print("  [6b3] motion max_event roll: stop=%d start=%d state=%s; "
+          "disabled-legacy=%d stops -> %s"
+          % (n_stop, n_start, smx.state,
+             sum(1 for a, r in events_y if a == "stop_rec"),
+             "PASS" if t6b3 else "FAIL"))
+    ok = ok and t6b3
 
     # 6c) 人员告警状态机（独立于录像）：人出现发 start、持续无人 16s 发 end
     events_p = []
