@@ -191,6 +191,40 @@ V1 只检测：
 - WAITING_FOR_CLEAR：暂时低于阈值，等待无变动超时。
 - FINALIZING：停止录像并完成文件封装。
 
+**V1.3（2026-12-24 事故定案）：事件最长时长上限（`event.max_event_sec`，默认 600s，<=0 不启用）**
+
+必须为单个录像事件设置可配置的最长时长上限。原因：当场景处于持续活动
+状态（人/物体长期处于画面内、变动比例持续高于触发阈值不回落）时，无变动
+收尾条件永不满足，事件会无限延长，产生**永不 finalize 的单一巨大录像文件**。
+
+实证（2026-12-24，rk3399pro 设备）：NIR 于 23:19 触发一个运动事件，其后
+motion 持续维持 58%–89%（场景内有人反复进出），事件 15 小时未结束，单一
+`.incomplete` 文件涨到 **9.7GB**；期间：
+
+- 该文件永不 finalize → **一整天 NAS 上 nir 目录无任何运动录像**（同步队列
+  只收封装完成的 `.mp4`，忽略 `.incomplete`）；
+- 本地盘 12GB 涨到 100% → 重演 journal 截断 / ntfy 500 / 写不进的连锁故障。
+
+行为定义（实现于 `src/detector/live.py` `MotionEventState.on_motion`）：
+
+- 事件持续时长达到 `max_event_sec` 时强制 `stop_rec`，reason=`max_duration`；
+- **保留录像文件**（不同于 `too_short` 的删除），正常 finalize 并入队同步 NAS；
+- 若下一帧运动比例仍 >= trigger，状态机从 IDLE **同帧直接 start 新事件**
+  （`seq` 递增、新 event_id），形成**滚动分段**，分段间隙 <1 个检测间隔；
+- `max_event_sec <= 0` 时完全禁用该上限（旧行为，向后兼容）。
+
+默认 600s（10 分钟）的取值依据：单段 ≤10min 的 mp4（2Mbps ≈ 150MB/路）
+单次 SMB 上传稳定（实测 ≤1.2GB 单文件上传可靠，9.7GB 反复断连）；连续活动
+被切成等长段逐段上传，既不漏同步也不失控。
+
+验收判据（selftest `[6b3]`）：
+
+- 持续高 motion（ratio 恒 >= trigger）+ `max_event_s=60`：第 60 帧强制
+  `stop_rec(max_duration)` 一次，**同帧** `start_rec` 新段一次，最终
+  state=RECORDING（滚动续录）；
+- `max_event_s<=0`（禁用）：同样 200 帧持续高 motion，**0 次自动 stop**，
+  保持 RECORDING（旧行为不变）。
+
 ## 4.3 录像文件
 
 **V1.3（2026-12-18 用户定案）：事件预缓冲 + 连续帧确认**
