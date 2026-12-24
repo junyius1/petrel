@@ -199,8 +199,31 @@ int recorder_start(recorder_t *r, const char *root, const char *cam,
                    const uint8_t *hdr, size_t hdr_sz) {
     pthread_mutex_lock(&r->lock);
     if (r->active || r->broken) {
-        pthread_mutex_unlock(&r->lock);
-        return -1;
+        /* 自愈（2026-12-24 现场）：broken = 上个 ffmpeg 已死（EPIPE，如磁盘
+         * 写满期间），但此前 broken 无清除路径（recorder_stop 只在
+         * active 时执行）——录像 finalize 后（active=0）detector 事件继续，
+         * 此后每次 start_rec 都被 broken 永久**静默**拒绝：本地无
+         * .incomplete、live 镜像无料可传、录像静默丢失（nir 16:55-17:44
+         * 实证，仅重启 pipe 才恢复）。这里清死态（收僵尸 ffmpeg、关
+         * pipe 写端）后重评：active（仍在录）继续拒绝，broken 单独不再
+         * 阻塞。 */
+        if (!r->active && r->broken) {
+            if (r->pipe_w >= 0) { close(r->pipe_w); r->pipe_w = -1; }
+            if (r->ffmpeg_pid > 0) {
+                int st;
+                while (waitpid(r->ffmpeg_pid, &st, WNOHANG) > 0) {}
+                r->ffmpeg_pid = 0;
+            }
+            fprintf(stderr, "%s: recorder self-heal: broken cleared "
+                    "(stale ffmpeg reaped)\n", APP);
+            r->broken = 0;
+        }
+        if (r->active || r->broken) {
+            fprintf(stderr, "%s: recorder_start rejected "
+                    "(active=%d broken=%d)\n", APP, r->active, r->broken);
+            pthread_mutex_unlock(&r->lock);
+            return -1;
+        }
     }
     if (!event_id || !*event_id) event_id = "rec";
     if (fps <= 0) fps = 30;
