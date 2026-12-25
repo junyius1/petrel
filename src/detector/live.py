@@ -15,7 +15,7 @@ petrel-detector live — P4 起活帧检测 + 事件状态机 + 自动录像
            -> 变动像素比例 ratio
            -> 录像事件状态机（PRD §4.2）：
                IDLE --ratio>=trigger--> RECORDING（start_rec,
-                   event_id=motion_<UTC>_<seq>）
+                   event_id=motion_<北京时间>_<seq>）
                RECORDING --ratio>=end--> 刷新 last_active
                RECORDING --ratio<end--> WAITING_FOR_CLEAR（继续录像，
                    开始无变动倒计时）
@@ -218,8 +218,10 @@ class PersonEventState(object):
 
     def _event_id(self, now):
         self.seq += 1
+        # 北京时间（设备 TZ=Asia/Shanghai，无 DST）；"Z" 仅保持文件名格式，
+        # 不代表 UTC
         return "person_%s_%d" % (time.strftime("%Y%m%dT%H%M%SZ",
-                                               time.gmtime(now)), self.seq)
+                                               time.localtime(now)), self.seq)
 
     def on_detection(self, has_person):
         now = self.now()
@@ -345,8 +347,10 @@ class MotionEventState(object):
 
     def _event_id(self, now):
         self.seq += 1
+        # 北京时间（设备 TZ=Asia/Shanghai，无 DST）；"Z" 仅保持文件名格式，
+        # 不代表 UTC
         return "motion_%s_%d" % (time.strftime("%Y%m%dT%H%M%SZ",
-                                               time.gmtime(now)), self.seq)
+                                               time.localtime(now)), self.seq)
 
     def on_motion(self, ratio):
         now = self.now()
@@ -436,8 +440,10 @@ class PersonAlertState(object):
 
     def _event_id(self, now):
         self.seq += 1
+        # 北京时间（设备 TZ=Asia/Shanghai，无 DST）；"Z" 仅保持文件名格式，
+        # 不代表 UTC
         return "person_%s_%d" % (time.strftime("%Y%m%dT%H%M%SZ",
-                                               time.gmtime(now)), self.seq)
+                                               time.localtime(now)), self.seq)
 
     def on_detection(self, has_person):
         now = self.now()
