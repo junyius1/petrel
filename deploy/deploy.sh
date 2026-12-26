@@ -106,6 +106,7 @@ echo "==> [3/6] 安装源码与配置"
 # 打包源码（相对 ROOT）：common/ src/detector/ src/ctrl/ config/ deploy/systemd/
 # 以及已构建二进制（若存在）
 TAR_ITEMS="common src/detector src/ctrl src/npu src/pipe src/rtsp config deploy/systemd"
+[ -f "$ROOT/deploy/hwlib-guard.sh" ] && TAR_ITEMS="$TAR_ITEMS deploy/hwlib-guard.sh"
 [ -f "$ROOT/src/rtsp/petrel-rtsp" ] && TAR_ITEMS="$TAR_ITEMS src/rtsp/petrel-rtsp"
 [ -f "$ROOT/src/pipe/petrel-pipe" ] && TAR_ITEMS="$TAR_ITEMS src/pipe/petrel-pipe"
 ( cd "$ROOT" && tar czf "$TARBALL" $TAR_ITEMS )
@@ -217,6 +218,29 @@ run "systemctl daemon-reload"
 for u in petrel-ntfy petrel-pipe-rgb petrel-pipe-nir petrel-detector-rgb petrel-detector-nir petrel-ctrl petrel-rtsp; do
   run "systemctl enable $u"
 done
+# 硬件库基线自愈（docs/INCIDENT_MPP_150_APT_2026-12-18.md 第一次 + 2026-12-26 复发）：
+#   apt 类操作会把 librockchip_{mpp,vpu}.so.1 符号链接翻到 MPP 1.5.0 → pipe/rtsp
+#   SEGV 重启循环（重启设备无效）。guard 每 5 分钟核对"符号链接解析后的有效
+#   MD5"，失配自动指回 1.4.0 并重启受影响服务；.so.0 基线文件损坏则 CRITICAL
+#   不动手（需人工重放）。旧基线核对只查 .so.0 文件名 MD5，链接被翻照样通过。
+run "mkdir -p $INSTALL/deploy"
+if [ "$LOCAL" -eq 1 ]; then
+  run "cp /tmp/petrel-deploy-src/deploy/hwlib-guard.sh $INSTALL/deploy/hwlib-guard.sh"
+else
+  put_file "$ROOT/deploy/hwlib-guard.sh" "$INSTALL/deploy/hwlib-guard.sh"
+fi
+run "chmod 755 $INSTALL/deploy/hwlib-guard.sh"
+for f in petrel-hwlib-guard.service petrel-hwlib-guard.timer; do
+  if [ "$LOCAL" -eq 1 ]; then
+    cp "/tmp/petrel-deploy-src/deploy/systemd/$f" "/etc/systemd/system/$f"
+  else
+    scp "$ROOT/deploy/systemd/$f" "$HOST:/etc/systemd/system/$f"
+  fi
+done
+run "systemctl daemon-reload"
+srun "systemctl enable --now petrel-hwlib-guard.timer"
+# 部署时立即跑一次基线自检/自愈（root；失败不阻断部署，仅报告）
+srun "sh $INSTALL/deploy/hwlib-guard.sh" || echo "警告: hwlib-guard 报告异常，见 journalctl -u petrel-hwlib-guard"
 # /run/petrel（tmpfs）由 pipe main.c / ctrl smb_sync 以 firefly 身份自建（P9：
 # 单位不带 RuntimeDirectory，避免 systemd 在 stop 时清目录殃及在跑的 socket）
 run "mkdir -p /run/petrel 2>/dev/null || true"

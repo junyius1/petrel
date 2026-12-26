@@ -1,0 +1,12 @@
+[Unit]
+Description=Petrel NVR — run hwlib guard every 5 minutes
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=5min
+# OnBootSec 给系统/服务启动留 60s 窗口，避免开机即重启服务
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

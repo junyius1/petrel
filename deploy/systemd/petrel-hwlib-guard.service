@@ -1,0 +1,12 @@
+[Unit]
+Description=Petrel NVR — MPP/VPU hardware library baseline self-heal
+After=network.target
+ConditionPathExists=/opt/petrel/deploy/hwlib-guard.sh
+
+[Service]
+Type=oneshot
+# 需 root（改 /lib 符号链接 + dpkg hold + systemctl restart）
+User=root
+ExecStart=/opt/petrel/deploy/hwlib-guard.sh
+# CRITICAL（基线文件损坏）时 exit 1，便于 journal 检索
+# 不做 Restart（oneshot），timer 下轮会再试
