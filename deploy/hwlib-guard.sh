@@ -39,8 +39,8 @@ eff_md5() {
 }
 
 check_one() {
-  so1=$LIBDIR/$1.1
-  so0=$LIBDIR/$1
+  so1=$LIBDIR/$1.so.1
+  so0=$LIBDIR/$1.so.0
   have0=$(md5sum "$so0" 2>/dev/null | awk '{print $1}')
   if [ "$have0" != "$2" ]; then
     echo "CRITICAL: $1.0 MD5=${have0:-MISSING} != baseline $2 —— known-good 库损坏，需人工重放 1.4.0 库（docs/INCIDENT_MPP_150_APT_2026-12-18.md）"
