@@ -101,12 +101,31 @@ echo "==> [2/6] 创建部署目录"
        $INSTALL/data/recordings $INSTALL/data/state $INSTALL/data/logs"
 run "chown -R firefly:firefly $INSTALL && chmod 755 $INSTALL"
 
+# 时间同步统一由系统服务 systemd-timesyncd 承担（2026-12-28 定案）：
+#   - 自写 petrel-time-sync.sh 已删（产生于 systemd 235 时代 timesyncd
+#     出厂损坏的历史；现设备 systemd 245 timesyncd 正常）。存量设备上的
+#     旧 unit 幂等清理。
+#   - 钉死可信 NTP 源 + RootDistanceMaxSec=3（>3s 偏差样本直接丢弃，
+#     防公共池坏样本单次 step 墙钟 24h —— 2026-12-26 事故根因）。
+srun "systemctl disable --now petrel-time-sync.timer petrel-time-sync.service 2>/dev/null || true"
+srun "rm -f /etc/systemd/system/petrel-time-sync.service /etc/systemd/system/petrel-time-sync.timer"
+srun "sh -c '[ -f /etc/systemd/timesyncd.conf.factory ] || cp /etc/systemd/timesyncd.conf /etc/systemd/timesyncd.conf.factory'"
+if [ "$LOCAL" -eq 1 ]; then
+  run "cp $ROOT/deploy/timesyncd.conf /etc/systemd/timesyncd.conf"
+else
+  put_file "$ROOT/deploy/timesyncd.conf" "/etc/systemd/timesyncd.conf"
+fi
+run "systemctl daemon-reload"
+srun "systemctl restart systemd-timesyncd"
+run "timedatectl show 2>/dev/null | grep -E 'NTP=|NTPSynchronized=' || true"
+
 # ---------------------------------------------------------------- [3] 源码（tar 流）
 echo "==> [3/6] 安装源码与配置"
 # 打包源码（相对 ROOT）：common/ src/detector/ src/ctrl/ config/ deploy/systemd/
 # 以及已构建二进制（若存在）
 TAR_ITEMS="common src/detector src/ctrl src/npu src/pipe src/rtsp config deploy/systemd"
 [ -f "$ROOT/deploy/hwlib-guard.sh" ] && TAR_ITEMS="$TAR_ITEMS deploy/hwlib-guard.sh"
+[ -f "$ROOT/deploy/timesyncd.conf" ] && TAR_ITEMS="$TAR_ITEMS deploy/timesyncd.conf"
 [ -f "$ROOT/src/rtsp/petrel-rtsp" ] && TAR_ITEMS="$TAR_ITEMS src/rtsp/petrel-rtsp"
 [ -f "$ROOT/src/pipe/petrel-pipe" ] && TAR_ITEMS="$TAR_ITEMS src/pipe/petrel-pipe"
 ( cd "$ROOT" && tar czf "$TARBALL" $TAR_ITEMS )

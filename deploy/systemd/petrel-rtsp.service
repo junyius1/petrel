@@ -1,8 +1,8 @@
 [Unit]
 Description=Petrel NVR — RTSP combined stream (RGB top / NIR bottom, 640x960 H.264)
 Documentation=file:/opt/petrel/docs/RTSP_DESIGN.md
-Wants=petrel-pipe-rgb.service petrel-pipe-nir.service petrel-time-sync.service
-After=network.target local-fs.target petrel-pipe-rgb.service petrel-pipe-nir.service petrel-time-sync.service
+Wants=petrel-pipe-rgb.service petrel-pipe-nir.service
+After=network.target local-fs.target petrel-pipe-rgb.service petrel-pipe-nir.service
 
 [Service]
 Type=simple
