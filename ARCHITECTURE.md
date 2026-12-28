@@ -128,26 +128,39 @@ area/wh/conf 单特征均无法分离，空间位置才是完美判别，详见 
 
   ### 2.4 UVC 僵尸看门狗（pipe 内，2026-12-28）
 
-  EP17 相机会进入 UVC 僵尸态：USB 仍枚举（`lsusb` 正常、by-id 节点存在）但
-  驱动不再产帧。软件侧 V4L2 重连（5s 看门狗 → close/reopen）对此无效——
-  2026-12-29 实测需 USB 层重枚举（`authorized 0→1`）才能恢复。
+  EP17 相机有两类 UVC 故障，软件侧 V4L2 重连（5s 看门狗 → close/reopen）
+  对两者都无效，需 USB 层重枚举（`authorized 0→1` / unbind-bind）恢复：
+
+  1. **黑屏停帧**（2026-12-28 RGB 事故）：USB 仍枚举、by-id 节点在，驱动
+     不再产帧。
+  2. **帧定格**（2026-12-28 NIR 事故）：30fps 帧照出，但内容恒定——驱动
+     重发同一帧缓存。危害：检测器背景模型"只吸收非变动像素"，定格帧里
+     与背景差 >diff_threshold 的像素永不收敛 → 恒定"检测到运动" → 连续
+     2h 录 1.9GB 无内容视频（每 10min max_event 切段）。
+
+  统一判据：距上次**内容不同**的帧 ≥ 阈值。健康相机的 MJPG 帧字节逐帧
+  不同（传感器读出噪声 + 熵编码，2026-12-28 设备实证：NIR 615KB 帧
+  30/30 differs），驱动定格 = 字节相同，故"相邻帧 MJPG 字节相同"是
+  零误报的定格信号；停帧则根本没有新帧。
 
   ```
   pipe 主循环每轮:
-    无帧起点 = t_last_frame（曾出帧）| t_open（本段未出帧）| t_start（从未打开）
-      —— 全部 CLOCK_MONOTONIC，出帧/open 成功即自然清零
-    无帧 ≥ capture.no_frame_reset_sec（默认 600s）
+    无"内容不同帧"起点 = t_last_distinct（本段已打开；仅帧内容变化时刷新，
+      v4l2_cap_dqbuf 内相邻帧 memcmp）| t_start（从未打开）
+    距该起点 ≥ capture.no_frame_reset_sec（默认 600s）
       && 冷却门放行（复位后 300s 内不再触发）
+      → v4l2_cap_close（释放 fd + mmap，防 unbind 后 use-after-free SEGV）
       → fork+exec: sudo -n /opt/petrel/bin/petrel-cam-usb-reset <usb_sysdir>
-        （helper：authorized 0→1 + udev settle，只碰本相机端口；
-         失败时回退 unbind/bind）
+        （sysdir 每次触发实时重解析；helper 只碰本相机端口的
+         unbind/bind/authorized）
       → 继续原重连循环（不重启进程、不动其他路）
   ```
 
   - **每路独立**：rgb/nir 是两个 pipe 进程，各盯自己的 by-id 路径，互不影响。
   - **降级**：helper 缺失（部署未装）或 sysdir 解析不出（节点消失）→ 日志
     显形，只走重连循环；sudo 不可用时 helper 退出码非 0，同样不阻断。
-  - **可观测**：`stats` UDS 增 `usb_resets` 计数；journal 关键字 `USB-WD:`。
+  - **可观测**：`stats` UDS 增 `usb_resets` 计数 + `still_sec`（距上次内容
+    不同帧的秒数，健康 ≈0、定格时增长）；journal 关键字 `USB-WD:`。
   - 配置：`capture.no_frame_reset_sec`（≤0 禁用升级）/
     `capture.usb_reset_enabled`（总开关），见 CONFIGURATION.md。
 

@@ -47,6 +47,13 @@ typedef struct {
     struct timespec t_open;    /* 本段连接起始 */
     struct timespec t_last_frame;
     int    have_last;
+    /* 帧定格看门狗：与"上一帧"字节比对（MJPG 未压缩域，2026-12-28 实证：
+     * 健康相机 MJPG 帧帧字节不同——传感器噪声；驱动定格 = 重发同一帧缓存
+     * → 字节逐帧相同）。t_last_distinct 仅在内容变化时更新（首帧=段起点），
+     * 无不同帧 ≥ no_frame_reset_sec 由 main.c 升级 USB 复位。 */
+    struct timespec t_last_distinct;
+    char  *prev_frame;         /* 上一帧 MJPG 内容副本（heap；close/release 释放） */
+    size_t prev_frame_len;
     /* V1.1 Probe-3：最近一帧的双时间戳（PRT_REQUEST_OVERLAY 应答头）。
      * t_v4l2_frame = v4l2_buffer.timestamp（驱动硬件时间戳，帧采集时刻）；
      * t_rt_frame   = DQBUF 返回时刻的 CLOCK_REALTIME（主机墙钟，与 detector/

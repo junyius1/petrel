@@ -34,9 +34,11 @@ capture:
   fourcc: MJPG
   reconnect_interval_sec: 2             # 断连重连间隔
   watchdog_sec: 5                       # 无帧看门狗：超时无帧视为断连
-  no_frame_reset_sec: 600               # UVC 僵尸升级：持续无帧 ≥ 该秒数（单调钟累计，
-                                        # 软件重连无效时）对该相机做 USB 层复位。
-                                        # ≤0 = 禁用升级（只走重连）。
+  no_frame_reset_sec: 600               # UVC 故障升级：持续 ≥ 该秒数没有"内容不同的
+                                        # 帧"（单调钟；帧字节级相同=定格也算）→ 对该相机
+                                        # 做 USB 层复位。统一覆盖黑屏停帧（驱动无帧）与
+                                        # 帧定格（驱动重发同一帧缓存，健康相机的 MJPG
+                                        # 帧字节必然逐帧不同，见 pipe 内实证）。≤0 = 禁用。
   usb_reset_enabled: 1                  # USB 复位总开关（0 = 强制禁用，即使上面 >0）
   frame_queue: 8                        # DMA 缓冲队列深度
 

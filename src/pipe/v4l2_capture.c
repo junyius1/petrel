@@ -166,6 +166,10 @@ static void cap_release_bufs(v4l2_cap_t *cap) {
     }
     cap->bufsz = 0;
     cap->base = NULL;
+    /* 上一帧 MJPG 副本（帧定格看门狗）：close/失败路径统一释放，防重连泄漏 */
+    free(cap->prev_frame);
+    cap->prev_frame = NULL;
+    cap->prev_frame_len = 0;
 }
 
 int v4l2_cap_open(v4l2_cap_t *cap, const cconfig_t *cfg) {
@@ -240,9 +244,11 @@ int v4l2_cap_open(v4l2_cap_t *cap, const cconfig_t *cfg) {
 
     cap->fd = fd;
     /* 累计统计（frames_captured/frames_dropped/reconnects/errors）跨重连保留；
-     * 仅重置本段状态：首帧未到、段起点时间（fps 按段起算） */
+     * 仅重置本段状态：首帧未到、段起点时间（fps 按段起算）、首帧锚点
+     * （帧定格看门狗：开段瞬间 t_last_distinct=t_open，首帧到达即更新） */
     cap->have_last = 0;
     ts_now(&cap->t_open);
+    cap->t_last_distinct = cap->t_open;
     return 0;
 }
 
@@ -269,6 +275,30 @@ int v4l2_cap_dqbuf(v4l2_cap_t *cap) {
     }
     cap->frames_captured++;
     ts_now(&cap->t_last_frame);
+    /* 帧定格看门狗：MJPG 域字节比对（未压缩，memcmp 最便宜）。
+     * 健康相机逐帧字节不同（2026-12-28 实证：NIR 615KB 帧 30/30 differs，
+     * 传感器读出噪声 + MJPG 熵编码使其字节级必然不同）；驱动定格 = 重发
+     * 同一帧缓存 → 字节相同 → t_last_distinct 冻结，main.c 据此在
+     * no_frame_reset_sec 后升级 USB 复位。首帧（无 prev）= 内容变化。 */
+    if (b.length > 0) {
+        int distinct = 1;
+        if (cap->prev_frame && cap->prev_frame_len == b.length) {
+            /* 帧长恒定（EP17 实测逐帧同长）：原地比对+复用缓冲，免逐帧分配 */
+            distinct = (memcmp(cap->prev_frame, cap->bufs[b.index].ptr,
+                               b.length) != 0);
+            memcpy(cap->prev_frame, cap->bufs[b.index].ptr, b.length);
+        } else {
+            cap->prev_frame = (char *)realloc(cap->prev_frame, b.length);
+            if (cap->prev_frame) {
+                memcpy(cap->prev_frame, cap->bufs[b.index].ptr, b.length);
+                cap->prev_frame_len = b.length;
+            } else {
+                cap->prev_frame_len = 0;   /* OOM：保守不触发 */
+            }
+        }
+        if (distinct)
+            cap->t_last_distinct = cap->t_last_frame;
+    }
     cap->have_last = 1;
     cap->latest_idx = b.index;
     /* V1.1：双时间戳（V4L2 硬件 ts + 主机 REALTIME，PRT_REQUEST_OVERLAY 用）。

@@ -266,15 +266,15 @@ static void usb_wd_check(v4l2_cap_t *cap) {
     if (!g_usb_wd.enabled) return;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    /* 无帧起点（全部 CLOCK_MONOTONIC，复用 v4l2_cap_t 现有时间戳）：
-     *   have_last      → 最近一帧 t_last_frame（曾出帧后僵尸停帧）
-     *   否则 t_open!=0 → 本段打开时刻（已 open 但始终未出帧 = 开即僵尸）
-     *   否则           → 进程起点 t_start（从未成功打开 = 重连循环中）
-     * 首帧到达时 t_last_frame 更新、每次 open 成功 t_open 更新 → 无帧累计
-     * 自然清零，无需额外状态机。 */
+    /* 无"内容不同帧"起点（全部 CLOCK_MONOTONIC，复用 v4l2_cap_t 时间戳）。
+     * 统一判据覆盖两类故障：
+     *   ① 黑屏/UVC 僵尸：驱动停帧 → 没有新帧 → 距 t_last_distinct 一直涨
+     *   ② 帧定格：驱动重发同一帧缓存 → 新帧字节相同 → t_last_distinct 不
+     *      刷新（v4l2_cap_dqbuf 仅在帧内容变化时更新它）→ 同样涨满
+     * 锚点：本段已打开 → t_last_distinct（首帧到达/内容变化即刷新；开段
+     * 瞬间 =t_open）；从未打开 → 进程起点 t_start（重连循环中）。 */
     struct timespec anchor;
-    if (cap->have_last)                    anchor = cap->t_last_frame;
-    else if (cap->t_open.tv_sec != 0)      anchor = cap->t_open;
+    if (cap->t_open.tv_sec != 0)           anchor = cap->t_last_distinct;
     else                                   anchor = g_usb_wd.t_start;
     long elapsed_ms = (long)((now.tv_sec - anchor.tv_sec) * 1000 +
                              (now.tv_nsec - anchor.tv_nsec) / 1000000);
@@ -311,7 +311,7 @@ static void usb_wd_check(v4l2_cap_t *cap) {
          * 映射会令后续 open 的 S_FMT 永远 EBUSY）。 */
         if (cap->fd >= 0) {
             log_line(g_cam, "USB-WD: releasing V4L2 fd + mmap before reset");
-            v4l2_cap_close(&cap);
+            v4l2_cap_close(cap);   /* 签名 v4l2_cap_t *cap，勿多取地址 */
         }
         log_line(g_cam, "USB-WD: no frame for %ld s (threshold %ld s);"
                  " resetting usb device %s via helper",

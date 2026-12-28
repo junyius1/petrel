@@ -225,10 +225,19 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             }
             hwpipe_unlock(pipe);
         }
+        /* 帧定格看门狗可观测：距上次“内容不同帧”的秒数（本段已打开时）。
+         * 健康相机 ≈0；驱动定格时随时间增长——复位/排障一眼可见。 */
+        long still_sec = -1;
+        if (cap->t_open.tv_sec != 0) {
+            struct timespec mts2;
+            clock_gettime(CLOCK_MONOTONIC, &mts2);
+            still_sec = (long)(mts2.tv_sec - cap->t_last_distinct.tv_sec);
+            if (still_sec < 0) still_sec = 0;
+        }
         snprintf(extra, sizeof extra,
             ",\"cam\":\"%s\",\"running\":%s,\"status\":\"%s\","
             "\"frames_captured\":%llu,\"frames_dropped\":%llu,"
-            "\"reconnects\":%llu,\"errors\":%llu,\"usb_resets\":%llu,"
+            "\"reconnects\":%llu,\"errors\":%llu,\"usb_resets\":%llu,\"still_sec\":%ld,"
             "\"fps_avg\":%.2f,\"last_frame_age_ms\":%ld,"
             "\"watchdog_ms\":%d,\"reconnect_interval_ms\":%ld,"
             "\"width\":%u,\"height\":%u,\"fps_target\":%u,"
@@ -243,6 +252,7 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             (unsigned long long)cap->reconnects,
             (unsigned long long)cap->errors,
             (unsigned long long)cap->usb_resets,
+            still_sec,
             v4l2_cap_fps(cap), age,
             cap->watchdog_ms, reconnect_interval_ms,
             cap->width, cap->height,
