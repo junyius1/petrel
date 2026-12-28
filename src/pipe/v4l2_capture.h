@@ -43,6 +43,7 @@ typedef struct {
     uint64_t frames_dropped;   /* 环形缓冲满时覆盖旧帧 */
     uint64_t reconnects;
     uint64_t errors;
+    uint64_t usb_resets;       /* UVC 僵尸 USB 复位次数（main.c 维护，stats 可观测） */
     struct timespec t_open;    /* 本段连接起始 */
     struct timespec t_last_frame;
     int    have_last;
@@ -100,5 +101,10 @@ long v4l2_cap_last_frame_age_ms(const v4l2_cap_t *cap);
 /* USB 带宽检查：读 by-id 设备及其父级 hub 的 bwalloc/bwused（µframe 单位），
  * 输出到 detail。找不到设备返回 -1。 */
 int v4l2_usb_bw_report(const char *devpath, char *detail, size_t detail_sz);
+
+/* 由 by-id 路径解析该相机的 USB 设备 sysfs 目录
+ * （/sys/bus/usb/devices/<portpath>，如 .../4-1）。成功 0，失败 -1
+ * （设备未接 / 无 sysfs 映射）。UVC 僵尸 USB 复位（main.c 看门狗）用。 */
+int v4l2_cap_usb_sysdir(const char *devpath, char *out, size_t outsz);
 
 #endif

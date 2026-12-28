@@ -47,6 +47,12 @@ capture:
   fourcc: MJPG
   reconnect_interval_sec: 2         # 断连重连间隔（摄像头拔插自动恢复）
   watchdog_sec: 5                   # 无帧看门狗：超时无帧判定断连 → 重连
+  no_frame_reset_sec: 600           # UVC 僵尸升级阈值：持续无帧 ≥ 该秒数（CLOCK_MONOTONIC
+                                    # 累计，出帧即清零）且软件重连（5s 看门狗）无效时，
+                                    # 对该相机做 USB 层复位（EP17 UVC 僵尸：节点在但停帧，
+                                    # 仅重连不可恢复，需 authorized 0→1 强制重枚举）。
+                                    # ≤0 = 禁用升级，只走重连循环。
+  usb_reset_enabled: 1              # USB 复位总开关（0 = 强制禁用，即使上一项 >0）
   frame_queue: 8                    # DMA 缓冲队列深度
 ```
 

@@ -125,6 +125,7 @@ echo "==> [3/6] 安装源码与配置"
 # 以及已构建二进制（若存在）
 TAR_ITEMS="common src/detector src/ctrl src/npu src/pipe src/rtsp config deploy/systemd"
 [ -f "$ROOT/deploy/hwlib-guard.sh" ] && TAR_ITEMS="$TAR_ITEMS deploy/hwlib-guard.sh"
+[ -f "$ROOT/deploy/cam-usb-reset.sh" ] && TAR_ITEMS="$TAR_ITEMS deploy/cam-usb-reset.sh"
 [ -f "$ROOT/deploy/timesyncd.conf" ] && TAR_ITEMS="$TAR_ITEMS deploy/timesyncd.conf"
 [ -f "$ROOT/src/rtsp/petrel-rtsp" ] && TAR_ITEMS="$TAR_ITEMS src/rtsp/petrel-rtsp"
 [ -f "$ROOT/src/pipe/petrel-pipe" ] && TAR_ITEMS="$TAR_ITEMS src/pipe/petrel-pipe"
@@ -260,6 +261,22 @@ run "systemctl daemon-reload"
 srun "systemctl enable --now petrel-hwlib-guard.timer"
 # 部署时立即跑一次基线自检/自愈（root；失败不阻断部署，仅报告）
 srun "sh $INSTALL/deploy/hwlib-guard.sh" || echo "警告: hwlib-guard 报告异常，见 journalctl -u petrel-hwlib-guard"
+
+# UVC 僵尸 USB 复位 helper（pipe 内 usb-watchdog 升级路径调用，2026-12-28）：
+#   - EP17 UVC 僵尸（节点在但停帧、软件重连无效）需 USB 层重枚举（authorized 0→1）
+#   - pipe 以 firefly 运行，写 sysfs 需提权：firefly 属 %sudo 且本镜像 NOPASSWD
+#     （出厂事实），sudo -n 直接可用，无需新 sudoers；helper 自身只触碰入参端口
+#     的 authorized/bound + udev settle，不做全局 USB 操作
+#   - 缺失/提权失败时 pipe 启动日志显形并降级（只走重连循环），不阻断部署
+if [ "$LOCAL" -eq 1 ]; then
+  run "cp /tmp/petrel-deploy-src/deploy/cam-usb-reset.sh $INSTALL/bin/petrel-cam-usb-reset"
+else
+  put_file "$ROOT/deploy/cam-usb-reset.sh" "$INSTALL/bin/petrel-cam-usb-reset"
+fi
+run "chmod 755 $INSTALL/bin/petrel-cam-usb-reset && chown firefly:firefly $INSTALL/bin/petrel-cam-usb-reset"
+run "command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null \
+     && echo '    usb-reset 提权 OK（firefly NOPASSWD）' \
+     || echo '警告: sudo -n 不可用，pipe usb-watchdog 将自动禁用'"
 # /run/petrel（tmpfs）由 pipe main.c / ctrl smb_sync 以 firefly 身份自建（P9：
 # 单位不带 RuntimeDirectory，避免 systemd 在 stop 时清目录殃及在跑的 socket）
 run "mkdir -p /run/petrel 2>/dev/null || true"

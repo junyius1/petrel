@@ -328,7 +328,7 @@ long v4l2_cap_last_frame_age_ms(const v4l2_cap_t *cap) {
  * PORTPATH = 路径中最后一个含 ':' 的 token（接口）冒号前部分（如 5-1 / 1-1.2）。
  * 注意：glibc FORTIFY 的 __realpath_chk 要求 resolved 缓冲 >= PATH_MAX(4096)，
  * 否则即使实际路径很短也会 abort。失败返回 -1（设备未接/无 sysfs）。 */
-static int resolve_usb_sysdir(const char *devpath, char *out, size_t outsz) {
+int v4l2_cap_usb_sysdir(const char *devpath, char *out, size_t outsz) {
     char real[4096], node[4200];
     if (realpath(devpath, real) == NULL) return -1;
     const char *base = strrchr(real, '/');
@@ -364,7 +364,7 @@ static int resolve_usb_sysdir(const char *devpath, char *out, size_t outsz) {
 int v4l2_usb_bw_report(const char *devpath, char *detail, size_t detail_sz) {
     char sysdir[256];
     if (detail) detail[0] = 0;
-    if (resolve_usb_sysdir(devpath, sysdir, sizeof sysdir) != 0) {
+    if (v4l2_cap_usb_sysdir(devpath, sysdir, sizeof sysdir) != 0) {
         if (detail) snprintf(detail, detail_sz,
             "(usb sysfs not found for %s; bandwidth evidence = A01/A02 frame count)", devpath);
         return -1;

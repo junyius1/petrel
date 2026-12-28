@@ -126,6 +126,31 @@ area/wh/conf 单特征均无法分离，空间位置才是完美判别，详见 
   - 设计/实测依据见 `docs/RTSP_DESIGN.md` + `docs/RTSP_PROBE_RESULTS.md`；
     验收 A16–A29 见 `TEST_PLAN.md` P9.8 / `TEST_REPORT.md`。
 
+  ### 2.4 UVC 僵尸看门狗（pipe 内，2026-12-28）
+
+  EP17 相机会进入 UVC 僵尸态：USB 仍枚举（`lsusb` 正常、by-id 节点存在）但
+  驱动不再产帧。软件侧 V4L2 重连（5s 看门狗 → close/reopen）对此无效——
+  2026-12-29 实测需 USB 层重枚举（`authorized 0→1`）才能恢复。
+
+  ```
+  pipe 主循环每轮:
+    无帧起点 = t_last_frame（曾出帧）| t_open（本段未出帧）| t_start（从未打开）
+      —— 全部 CLOCK_MONOTONIC，出帧/open 成功即自然清零
+    无帧 ≥ capture.no_frame_reset_sec（默认 600s）
+      && 冷却门放行（复位后 300s 内不再触发）
+      → fork+exec: sudo -n /opt/petrel/bin/petrel-cam-usb-reset <usb_sysdir>
+        （helper：authorized 0→1 + udev settle，只碰本相机端口；
+         失败时回退 unbind/bind）
+      → 继续原重连循环（不重启进程、不动其他路）
+  ```
+
+  - **每路独立**：rgb/nir 是两个 pipe 进程，各盯自己的 by-id 路径，互不影响。
+  - **降级**：helper 缺失（部署未装）或 sysdir 解析不出（节点消失）→ 日志
+    显形，只走重连循环；sudo 不可用时 helper 退出码非 0，同样不阻断。
+  - **可观测**：`stats` UDS 增 `usb_resets` 计数；journal 关键字 `USB-WD:`。
+  - 配置：`capture.no_frame_reset_sec`（≤0 禁用升级）/
+    `capture.usb_reset_enabled`（总开关），见 CONFIGURATION.md。
+
   ## 3. UDS 协议（`common/proto.{h,py}`，pipe/detector 共享）
 
 - socket：`/run/petrel/pipe-<cam>.sock`（`/run` tmpfs，重启清空）

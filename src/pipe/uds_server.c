@@ -228,7 +228,7 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
         snprintf(extra, sizeof extra,
             ",\"cam\":\"%s\",\"running\":%s,\"status\":\"%s\","
             "\"frames_captured\":%llu,\"frames_dropped\":%llu,"
-            "\"reconnects\":%llu,\"errors\":%llu,"
+            "\"reconnects\":%llu,\"errors\":%llu,\"usb_resets\":%llu,"
             "\"fps_avg\":%.2f,\"last_frame_age_ms\":%ld,"
             "\"watchdog_ms\":%d,\"reconnect_interval_ms\":%ld,"
             "\"width\":%u,\"height\":%u,\"fps_target\":%u,"
@@ -242,6 +242,7 @@ int uds_server_handle(uds_server_t *s, const v4l2_cap_t *cap, const char *cam,
             (unsigned long long)cap->frames_dropped,
             (unsigned long long)cap->reconnects,
             (unsigned long long)cap->errors,
+            (unsigned long long)cap->usb_resets,
             v4l2_cap_fps(cap), age,
             cap->watchdog_ms, reconnect_interval_ms,
             cap->width, cap->height,

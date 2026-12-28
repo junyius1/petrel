@@ -16,6 +16,7 @@
  * 停录像（ffmpeg 正常退出落 moof）后 _exit(0)。长驻期间不 create/destroy MPP。
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -27,6 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include "common/proto.h"
 #include "cconfig.h"
@@ -238,6 +240,123 @@ static void *deadwatch_thread(void *arg) {
     return NULL;
 }
 
+/* UVC 僵尸看门狗（2026-12-28 事故）：EP17 UVC 可进入僵尸态——USB 仍枚举、
+ * by-id 符号链接仍在、v4l2 层无帧且重连循环无法自愈（2026-12-28 RGB 黑屏
+ * 实证，手动 USB 重枚举后恢复）。本看门狗在 no_frame_reset_sec 内持续无帧
+ * （fd<0 打不开 + fd>=0 无帧 均累计，CLOCK_MONOTONIC 抗 NTP 回拨——同事件
+ * 期间 NTP 曾把墙钟拨回 24h，wall-clock 计时在此场景不可用）时，对本路相
+ * 机的 USB 设备执行 unbind/bind 重枚举（sudo -n 受限 helper；RGB/NIR 实例
+ * 各自解析各自 by-id 路径、独立复位、互不影响），随后交还原有重连循环。
+ * 复位前先 v4l2_cap_close 释放 fd + mmap DMA 缓冲——对仍被本进程 mmap 的
+ * 设备做 USB unbind，内核作废那些映射，pipe 下次触碰即 SEGV（2026-12-28
+ * 受控测试实证：手动对健康设备复位 → 持有 fd 的 pipe 进程 signal 11）。
+ * 冷却 300s 防风暴；helper/sudo/sysfs 任一不可用则记日志降级（不阻断部署，
+ * 退化为纯 V4L2 重连）。no_frame_reset_sec=0 或 usb_reset_enabled: false
+ * 禁用。 */
+static struct {
+    int    enabled;        /* 0 = 禁用（配置关闭或 helper 不存在） */
+    long   threshold_ms;   /* 无帧累计阈值（ms） */
+    char   sysdir[128];    /* 本路相机的 /sys/bus/usb/devices/<port>（每次触发时实时解析） */
+    struct timespec t_start;      /* 进程起点（单调），从未成功打开时的无帧锚点 */
+    struct timespec t_next_reset; /* 冷却门：早于此时刻不触发复位 */
+    int    unresolvable_logged;   /* "sysdir 解析不出"告警已打印（防日志风暴） */
+} g_usb_wd;
+
+static void usb_wd_check(v4l2_cap_t *cap) {
+    if (!g_usb_wd.enabled) return;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    /* 无帧起点（全部 CLOCK_MONOTONIC，复用 v4l2_cap_t 现有时间戳）：
+     *   have_last      → 最近一帧 t_last_frame（曾出帧后僵尸停帧）
+     *   否则 t_open!=0 → 本段打开时刻（已 open 但始终未出帧 = 开即僵尸）
+     *   否则           → 进程起点 t_start（从未成功打开 = 重连循环中）
+     * 首帧到达时 t_last_frame 更新、每次 open 成功 t_open 更新 → 无帧累计
+     * 自然清零，无需额外状态机。 */
+    struct timespec anchor;
+    if (cap->have_last)                    anchor = cap->t_last_frame;
+    else if (cap->t_open.tv_sec != 0)      anchor = cap->t_open;
+    else                                   anchor = g_usb_wd.t_start;
+    long elapsed_ms = (long)((now.tv_sec - anchor.tv_sec) * 1000 +
+                             (now.tv_nsec - anchor.tv_nsec) / 1000000);
+    if (elapsed_ms < g_usb_wd.threshold_ms) return;
+    /* 冷却门（复位后 300s 内不再触发，无论成败） */
+    if (now.tv_sec < g_usb_wd.t_next_reset.tv_sec ||
+        (now.tv_sec == g_usb_wd.t_next_reset.tv_sec &&
+         now.tv_nsec <= g_usb_wd.t_next_reset.tv_nsec))
+        return;
+    /* 每次触发都实时重解析 sysdir（不信任启动时缓存）：设备节点消失（拔线/
+     * 部分死态）时启动缓存已失效，拿陈旧路径去 reset 不存在的端口、或重枚举
+     * 后端口变化（4-1→4-2）打到错误端口，都是静默失败。解析不出 = 本次复位
+     * 无从下手，只走重连循环（拔线场景重连循环本就正确）。 */
+    if (v4l2_cap_usb_sysdir(cap->devpath, g_usb_wd.sysdir,
+                            sizeof g_usb_wd.sysdir) != 0) {
+        if (!g_usb_wd.unresolvable_logged) {
+            log_line(g_cam, "USB-WD: no-frame %ld s but usb sysdir"
+                     " unresolvable (dev=%s) — reset skipped, reconnect loop"
+                     " continues", elapsed_ms / 1000, cap->devpath);
+            g_usb_wd.unresolvable_logged = 1;
+        }
+        g_usb_wd.t_next_reset = now;
+        g_usb_wd.t_next_reset.tv_sec += 300;
+        return;
+    }
+    g_usb_wd.unresolvable_logged = 0;
+    {
+        /* 复位前必须先释放本进程持有的 V4L2 fd 与 mmap DMA 缓冲——
+         * 对仍被本进程 mmap 的设备做 USB unbind，内核会作废那些映射，
+         * 复位后 pipe 下次 DQBUF/QBUF 触碰即 SEGV（use-after-free，
+         * 2026-12-28 受控测试实证：手动对健康设备复位 → 持有 fd 的 pipe
+         * 进程 signal 11）。close 同时 munmap（见 v4l2_cap_close），
+         * 复位后由主循环的重连分支干净 reopen（P8：不 munmap 的残留
+         * 映射会令后续 open 的 S_FMT 永远 EBUSY）。 */
+        if (cap->fd >= 0) {
+            log_line(g_cam, "USB-WD: releasing V4L2 fd + mmap before reset");
+            v4l2_cap_close(&cap);
+        }
+        log_line(g_cam, "USB-WD: no frame for %ld s (threshold %ld s);"
+                 " resetting usb device %s via helper",
+                 elapsed_ms / 1000, g_usb_wd.threshold_ms / 1000,
+                 g_usb_wd.sysdir);
+        pid_t pid = fork();
+        int st = 0;
+        if (pid == 0) {
+            int fd = open("/dev/null", O_RDWR);
+            if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+            execlp("sudo", "sudo", "-n",
+                   "/opt/petrel/bin/petrel-cam-usb-reset", g_usb_wd.sysdir,
+                   (char *)NULL);
+            _exit(127);
+        }
+        if (pid < 0) {
+            log_line(g_cam, "USB-WD: fork failed: %s", strerror(errno));
+        } else {
+            time_t t0 = time(NULL);
+            while (waitpid(pid, &st, WNOHANG) == 0) {
+                if (time(NULL) - t0 > 90) {
+                    kill(pid, SIGKILL);
+                    waitpid(pid, &st, 0);
+                    log_line(g_cam, "USB-WD: helper timeout (>90s) killed; continuing");
+                    break;
+                }
+                nanosleep(&(struct timespec){0, 200 * 1000000L}, NULL);
+            }
+        }
+        cap->usb_resets++;
+        if (pid >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0)
+            log_line(g_cam, "USB-WD: reset OK (usb_resets=%llu); reconnect loop continues",
+                     (unsigned long long)cap->usb_resets);
+        else if (pid >= 0)
+            log_line(g_cam, "USB-WD: helper rc=%d (exit) sig=%d (signal);"
+                     " reconnect loop continues (usb_resets=%llu)",
+                     WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+                     WIFSIGNALED(st) ? WTERMSIG(st) : 0,
+                     (unsigned long long)cap->usb_resets);
+    }
+    /* 冷却 300s（无论成败） */
+    g_usb_wd.t_next_reset = now;
+    g_usb_wd.t_next_reset.tv_sec += 300;
+}
+
 static void usage(const char *p) {
     fprintf(stderr,
         "usage: %s --cam <rgb|nir> --config <path> [opts]\n"
@@ -295,6 +414,32 @@ int main(int argc, char **argv) {
     uint32_t enc_fps    = (uint32_t)cconfig_geti(cfg, "pipeline.encode.fps", 30);
     long   box_color    = cconfig_geti(cfg, "pipeline.box_color_word", 0xff2c9615);
     const char *rec_root = cconfig_get(cfg, "recording.dir", "/opt/petrel/data/recordings");
+
+    /* UVC 僵尸 USB 复位看门狗（默认 600s 启用，见 usb_wd_check 头注） */
+    clock_gettime(CLOCK_MONOTONIC, &g_usb_wd.t_start);   /* 从未成功打开时的无帧锚点 */
+    long no_frame_reset_s = cconfig_geti(cfg, "capture.no_frame_reset_sec", 600);
+    long usb_reset_en     = cconfig_geti(cfg, "capture.usb_reset_enabled", 1);
+    if (no_frame_reset_s > 0 && usb_reset_en) {
+        struct stat stb;
+        if (stat("/opt/petrel/bin/petrel-cam-usb-reset", &stb) == 0) {
+            g_usb_wd.enabled = 1;
+            g_usb_wd.threshold_ms = no_frame_reset_s * 1000;
+            if (v4l2_cap_usb_sysdir(devpath, g_usb_wd.sysdir, sizeof g_usb_wd.sysdir) == 0)
+                log_line(cam, "usb-watchdog: on threshold=%lds sysdir=%s"
+                         " (re-resolved at each trigger)",
+                         no_frame_reset_s, g_usb_wd.sysdir);
+            else
+                log_line(cam, "usb-watchdog: on threshold=%lds; sysdir"
+                         " unresolvable at startup (dev=%s) — will re-resolve"
+                         " at each trigger", no_frame_reset_s, devpath);
+        } else {
+            log_line(cam, "usb-watchdog: DISABLED (helper /opt/petrel/bin/"
+                     "petrel-cam-usb-reset missing; deploy.sh installs it)");
+        }
+    } else {
+        log_line(cam, "usb-watchdog: disabled by config (no_frame_reset_sec=%ld"
+                 " usb_reset_enabled=%ld)", no_frame_reset_s, (long)usb_reset_en);
+    }
 
     v4l2_cap_t cap; memset(&cap, 0, sizeof cap);
     cap.fd = -1;
@@ -397,6 +542,7 @@ int main(int argc, char **argv) {
     long recon_backoff_ms = 0;                    /* 0 = 立即尝试 */
     struct timespec t_next_attempt = {0, 0};
     while (g_running) {
+        usb_wd_check(&cap);                       /* UVC 僵尸 USB 复位（单调钟，见头注） */
         /* 未打开 → 按退避节奏尝试打开（含启动时设备未就绪） */
         if (cap.fd < 0) {
             struct timespec now;
