@@ -178,6 +178,17 @@ motion:
                                         # 延迟 = (N-1) 个检测间隔（250ms 下 1 帧
                                         # = +250ms），由 recording.prebuffer_sec
                                         # 预卷吸收。1 = 旧行为（不确认）。
+  bg_stability_sec: 15                  # 背景锁死自愈（2026-12-30）："变动"像素
+                                        # 内容连续静止（帧间差 <= bg_noise_thresh）
+                                        # 满此秒数 -> 判为静止场景而非运动，恢复
+                                        # EMA 吸收，背景收敛、ratio 回落。治"场景
+                                        # 大变化后恒定 ratio 持续误录"（NIR 实证
+                                        # 45 分钟垃圾录像）。代价：人站立超此窗口
+                                        # 并入背景（一动立刻重新触发；YOLO 人员
+                                        # 告警不受影响）。0 = 关闭（纯冻结旧行为）。
+  bg_noise_thresh: 8                    # 内容静止的帧间差上限（灰度 0-255）：
+                                        # <=8 视为传感器噪声（EP17 实测噪声 <8）；
+                                        # 调高 = 更宽容易吸收，调低 = 更严。
 
 # NAS 连接参数（ip/smb_share/smb_path/smb_username/smb_password）在
 # credentials.local.yaml 的 nas 段（600 权限，不入库，PRD §14.13）；

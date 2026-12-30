@@ -120,6 +120,30 @@ detector:
 ```
 
 ```yaml
+# 录像触发 = 像素变动检测（与 YOLO 解耦；Y 平面灰度域）。
+# 注：示例值与 config.example.yaml 一致；设备生产值以
+# /opt/petrel/config/config.local.yaml 为准（现场标定，可能更严）。
+motion:
+  trigger_ratio: 0.13               # 变动像素 >= 13% 整幅画面 -> 启动录像
+  end_ratio: 0.12                   # 降到 < 12% 才开始计 no_motion_timeout
+                                    # （须 < trigger；中间区只暂停收尾计时）
+  diff_threshold: 48                # 单像素 |Y-背景| >= 48 才算"变动像素"
+                                    # （滤弱光/IR 补光噪声；调高更抗噪但小动作漏检）
+  bg_alpha: 0.05                    # 背景 EMA 系数（只吸收"未变动"像素）
+  downsample: 1                     # 灰度下采样倍数（1=640x480 原分辨率）
+  confirm_frames: 2                 # IDLE 下连续 N 帧 >= trigger 才起录（防抖）
+  bg_stability_sec: 15              # 背景锁死自愈（2026-12-30）："变动"像素内容
+                                    # 连续静止（帧间差 <= bg_noise_thresh）满此秒数
+                                    # -> 判为静止场景而非运动，恢复 EMA 吸收，背景
+                                    # 收敛、ratio 回落。治"场景大变化后恒定 ratio
+                                    # 持续误录"（NIR 实证 45 分钟垃圾录像）。
+                                    # 代价：人站立超此窗口并入背景（一动立刻重新
+                                    # 触发；YOLO 人员告警不受影响）。0 = 关闭。
+  bg_noise_thresh: 8                # 内容静止的帧间差上限（0-255）；<=8 视为
+                                    # 传感器噪声（EP17 实测噪声 <8）
+```
+
+```yaml
 event:
   no_person_timeout_sec: 15         # 最后一次检出后持续无人的收尾超时
                                     # （RECORDING→WAITING_FOR_CLEAR→超时无人→stop_rec）

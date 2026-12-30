@@ -138,18 +138,35 @@ class MotionDetector(object):
       - **只更新非变动像素**（运动目标区冻结）：运动目标不被吸收 -> 持续运动
         期间持续判定为"有变动"；静止背景（含 IR 补光/自动曝光的全局亮度变化）
         被 EMA 全局吸收 -> 不产生持续的误触发（PRD A07b 误触发抑制）。
+      - **内容静止吸收**（2026-12-30 背景锁死事故）：纯"冻结变动像素"有一个
+        死角——场景发生一次大变化（人走过/IR 跳变）后，与旧背景差 >diff 的
+        静止区域永远被标"变动"、永远不进 EMA -> 恒定 ratio 持续误录
+        （12-30 NIR 实证：18.9% 恒定、45 分钟、person=0、画面静止）。对策：
+        变动像素若**内容**连续 bg_stability_sec 秒不变（帧间差 <= bg_noise_
+        thresh，只有传感器噪声）-> 判定为静止场景而非运动 -> 恢复 EMA 吸收，
+        背景数十秒内收敛到真实场景，ratio 回落，垃圾事件正常收尾。代价（已
+        确认接受）：人站立超过 stability 窗口会并入背景（一动立刻重新产生
+        变动；YOLO 人员告警通道不受影响）。
       - 空房间 = 基线；人进入 = 相对基线的持续变动；人离开 = 回落基线 = 无变动。
     on_frame(y, w, h) 每帧一次，y = 灰度 (h,w)（直接取 NV12 的 Y 平面，省 CPU）。
     返回变动像素比例 (0.0-1.0)：|y-bg| > diff_thresh 的像素占比。
     downsample>1 时在下采样灰度上算（比例语义不变，省 CPU，写入日志）。
     numpy 全向量化（设备 numpy 1.13 兼容，无逐像素 Python 循环）。"""
 
-    def __init__(self, diff_thresh, alpha, downsample=1, log=None):
+    def __init__(self, diff_thresh, alpha, downsample=1, log=None,
+                 stability_sec=15.0, noise_thresh=8.0, now_fn=None):
         self.diff_thresh = float(diff_thresh)
         self.alpha = float(alpha)
         self.downsample = max(1, int(downsample))
         self.log = log or (lambda m: None)
+        # 内容静止吸收（见类 docstring）。now_fn 仅做时间戳比较（无 sleep），
+        # 时钟回拨只会让"静止时长"虚增 -> 背景提前收敛到当前场景，无害。
+        self.stability_sec = float(stability_sec)
+        self.noise_thresh = float(noise_thresh)
+        self._now = now_fn or time.time
         self._bg = None
+        self._prev = None            # 上一帧灰度（内容静止判据的参照）
+        self._last_change = None     # 每像素"最近一次内容变化"时刻
         self._last_ratio = 0.0
 
     def last_ratio(self):
@@ -159,8 +176,10 @@ class MotionDetector(object):
     def rebaseline(self):
         """重置背景模型（相机断流恢复后调用）：outage 期间场景/光照可能已
         变化，用旧背景判定会产生一次性尖峰误报。下一帧 on_frame 重建基线
-        （返回 0.0，不触发）。"""
+        （返回 0.0，不触发）。同时清内容静止判据的参照帧/变化时刻表。"""
         self._bg = None
+        self._prev = None
+        self._last_change = None
         self._last_ratio = 0.0
 
     def on_frame(self, y, w, h):
@@ -170,22 +189,34 @@ class MotionDetector(object):
             y = y[:h - h % d, :w - w % d].reshape(h // d, d, w // d, d)
             y = y.mean(axis=(1, 3))
         yg = y.astype("float32")
+        now = self._now()
         if self._bg is None or self._bg.shape != yg.shape:
             self._bg = yg.copy()
+            self._prev = yg.copy()
+            self._last_change = np.full(yg.shape, now, dtype="float32")
             self.log("motion baseline init size=%dx%d downsample=%d "
-                     "diff_thresh=%d alpha=%.2f"
+                     "diff_thresh=%d alpha=%.2f stability=%.0fs noise=%.0f"
                      % (yg.shape[1], yg.shape[0], d,
-                        int(self.diff_thresh), self.alpha))
+                        int(self.diff_thresh), self.alpha,
+                        self.stability_sec, self.noise_thresh))
             self._last_ratio = 0.0
             return 0.0
         diff = np.abs(yg - self._bg)
         changed = diff > self.diff_thresh
         ratio = float(changed.mean())
-        # 只更新非变动区（背景自适应含全局光照；运动目标冻结不吸收）
+        # 背景更新：非变动区照常 EMA；变动区里"内容持续静止"的像素（见类
+        # docstring）恢复 EMA 吸收，打破"锁死变动永不收敛"的死角。
+        dprev = np.abs(yg - self._prev)
+        moved = dprev > self.noise_thresh
+        stable = changed & (~moved) & (
+            (now - self._last_change) >= self.stability_sec)
         a = self.alpha
-        upd = ~changed
+        upd = (~changed) | stable
         if upd.any():
             self._bg[upd] += a * (yg[upd] - self._bg[upd])
+        if moved.any():
+            self._last_change[moved] = now
+        self._prev = yg.copy()
         self._last_ratio = ratio
         return ratio
 
@@ -823,6 +854,10 @@ def run_live(cam, cfg_path, stop_evt, log):
     diff_thr = float(msec.get("diff_threshold", 12))
     m_alpha = float(msec.get("bg_alpha", 0.05))
     m_ds = int(msec.get("downsample", 1))
+    # 内容静止吸收（2026-12-30 背景锁死）：变动区内容连续静止超过
+    # bg_stability_sec 且帧间差 <= bg_noise_thresh -> 判为静止场景恢复吸收。
+    m_stability = float(msec.get("bg_stability_sec", 15))
+    m_noise = float(msec.get("bg_noise_thresh", 8))
     # V1.3 连续帧确认（噪声抑制）：默认 2 帧（= 2 个检测间隔 ~500ms），
     # 单帧尖峰（传感器噪声/闪光）不再触发录像；=1 恢复旧行为。
     confirm_n = int(msec.get("confirm_frames", 2))
@@ -917,7 +952,8 @@ def run_live(cam, cfg_path, stop_evt, log):
                           time.time, log, cam, confirm_n=confirm_n,
                           max_event_s=max_event_s)
     alert_sm = PersonAlertState(no_alert_s, time.time, log, cam)
-    motion = MotionDetector(diff_thr, m_alpha, m_ds, log)
+    motion = MotionDetector(diff_thr, m_alpha, m_ds, log,
+                            stability_sec=m_stability, noise_thresh=m_noise)
     client = PipeClient(cam, timeout=5.0)
     # 启动对账（2026-12-18 现场实证）：detector 是唯一决定录像生命周期的进程，
     # 但 recorder(ffmpeg) 跑在 pipe 里且**无 max-duration**——detector 异常退出
@@ -1149,6 +1185,8 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
     diff_thr = float(msec.get("diff_threshold", 12))
     m_alpha = float(msec.get("bg_alpha", 0.05))
     m_ds = int(msec.get("downsample", 1))
+    m_stability = float(msec.get("bg_stability_sec", 15))
+    m_noise = float(msec.get("bg_noise_thresh", 8))
     confirm_n = int(msec.get("confirm_frames", 2))
     no_motion_s = float(esec.get("no_motion_timeout_sec",
                                  esec.get("no_person_timeout_sec", 15)))
@@ -1169,7 +1207,9 @@ def run_replay(cam, cfg_path, npz_paths, step_s, log):
                           clk, log, cam, confirm_n=confirm_n,
                           max_event_s=max_event_s)
     alert_sm = PersonAlertState(no_alert_s, clk, log, cam)
-    motion = MotionDetector(diff_thr, m_alpha, m_ds, log)
+    motion = MotionDetector(diff_thr, m_alpha, m_ds, log,
+                            stability_sec=m_stability, noise_thresh=m_noise,
+                            now_fn=clk)
     client = PipeClient(cam, timeout=5.0)
 
     log("replay starting cam=%s npz=%d files step=%.1fs/vframe "
@@ -1384,6 +1424,41 @@ def selftest():
     print("  [6a2] motion last_ratio/rebaseline: rebuild=%.2f last_ratio=%.2f -> %s"
           % (r_reb, md.last_ratio(), "PASS" if t6a2 else "FAIL"))
     ok = ok and t6a2
+
+    # 6a3) 内容静止吸收（2026-12-30 背景锁死回归防护）：
+    #   场景大变化后，变动区内容连续稳定（无移动、帧间差<=噪声）>= stability
+    #   -> 恢复 EMA 吸收 -> 背景收敛到真实场景 -> ratio 回落 0。
+    #   反向保障（6a 已覆盖短序列不变性）：stability 窗口内的持续变动区
+    #   仍冻结，不吸收。
+    class Sk(object):
+        t = 1000.0
+
+        def __call__(self):
+            return Sk.t
+
+        @staticmethod
+        def tick():
+            Sk.t += 1.0
+    Sk.t = 1000.0
+    md2 = MotionDetector(12, 0.5, 1, log=lambda m: None,
+                         stability_sec=5.0, noise_thresh=8.0, now_fn=Sk())
+    base2 = np.full((48, 64), 128, dtype="uint8")
+    blk = base2.copy()
+    blk[10:26, 10:26] = 230                       # 场景大变化（+102）
+    md2.on_frame(base2, 64, 48)                   # t=1000 首帧建基线
+    r = md2.on_frame(blk, 64, 48)                 # 变动区 8.3%
+    for _ in range(4):                            # t=1001..1004：稳定<5s，冻结
+        Sk.tick()
+        r = md2.on_frame(blk, 64, 48)
+    r_frozen = r                                  # 仍 8.3%（未被吸收）
+    for _ in range(9):                            # t=1005 起稳定>=5s：吸收
+        Sk.tick()
+        r = md2.on_frame(blk, 64, 48)             # EMA 收敛 -> 0
+    r_after = r
+    t6a3 = (r_frozen > 0.05 and r_after < 0.01)
+    print("  [6a3] motion content-stable absorption: frozen=%.2f after=%.2f -> %s"
+          % (r_frozen, r_after, "PASS" if t6a3 else "FAIL"))
+    ok = ok and t6a3
 
     # 6b) 状态机：ratio>=5% 触发 -> 持续 -> 连续无变动 16s(>15) 结束
     events_m = []
